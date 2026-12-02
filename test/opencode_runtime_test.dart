@@ -195,6 +195,73 @@ void main() {
     );
   });
 
+  test(
+    'output limit resumes the task and identical writes preserve the file',
+    () async {
+      final file = File('${root.path}/gameassist.php');
+      await file.writeAsBytes([0xef, 0xbb, 0xbf, ...'<?php'.codeUnits]);
+      await file.setLastModified(DateTime.utc(2020));
+      final modified = await file.lastModified();
+
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        switch (client.requests.length) {
+          case 1:
+            return [LlmTextDelta('Начинаю с'), LlmFinish('length')];
+          case 2:
+            expect(request.messages.last.text, contains('latest user request'));
+            expect(
+              request.messages.where((m) => m.role == 'user').first.text,
+              'О чем этот проект?',
+            );
+            return [
+              LlmToolCallEvent(
+                LlmToolCall(
+                  id: 'write-1',
+                  name: 'write',
+                  arguments: {'path': 'gameassist.php', 'content': '<?php'},
+                ),
+              ),
+              LlmFinish('tool-calls'),
+            ];
+          case 3:
+            expect(request.messages.last.text, contains('already has'));
+            return [
+              LlmToolCallEvent(
+                LlmToolCall(
+                  id: 'read-1',
+                  name: 'read',
+                  arguments: {'path': 'gameassist.php'},
+                ),
+              ),
+              LlmFinish('tool-calls'),
+            ];
+          default:
+            return [LlmTextDelta('Проверил файл.'), LlmFinish('stop')];
+        }
+      });
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          client: client,
+        ),
+        'О чем этот проект?',
+      );
+
+      expect(client.requests, hasLength(4));
+      expect(session.messages.where((m) => m.diagnostic), isEmpty);
+      expect(await file.lastModified(), modified);
+      expect(await file.readAsBytes(), [
+        0xef,
+        0xbb,
+        0xbf,
+        ...'<?php'.codeUnits,
+      ]);
+    },
+  );
+
   test('deleted session cannot be resurrected by late persistence', () async {
     final pending = store.persist(session);
     await store.delete(session.id);

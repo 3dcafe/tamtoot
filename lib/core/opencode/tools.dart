@@ -263,8 +263,16 @@ Tool _write() => Tool(
           head[2] == 0xbf;
       if (hadBom && !content.startsWith('\u{FEFF}')) output = '\u{FEFF}$content';
     }
+    final bytes = utf8.encode(output);
+    if (existed && await file.length() == bytes.length) {
+      final existing = await file.readAsBytes();
+      if (existing.length == bytes.length &&
+          existing.indexed.every((entry) => entry.$2 == bytes[entry.$1])) {
+        return ToolResult('File already has the requested content: $path');
+      }
+    }
     await file.parent.create(recursive: true);
-    await file.writeAsString(output);
+    await file.writeAsBytes(bytes);
     return ToolResult(
       '${existed ? 'Wrote' : 'Created'} file successfully: $path',
     );

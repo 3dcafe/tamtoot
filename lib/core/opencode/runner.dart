@@ -56,9 +56,10 @@ const _continueAfterIncompleteStream =
     'without repeating completed content.';
 
 const _continueAfterOutputLimit =
-    'Your last response hit the output token limit (stop reason: length). Do '
-    'not apologize, recap, or repeat yourself. Break the remaining work into '
-    'smaller pieces.';
+    '<system-reminder>The previous response hit the output limit. Follow the '
+    'latest user request and use completed tool results as checkpoints. '
+    'Resume with the next unfinished step. If tools are available, make one '
+    'small tool call for that step. Keep any final reply concise.</system-reminder>';
 
 /// System prompt ported from runner/prompt/system.txt; the tool guidance
 /// block is rendered by [_systemPrompt] like opencode's
@@ -98,6 +99,8 @@ String _systemPrompt(List<Tool> tools, String root) {
       '# Working in codebases\n'
       '- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n'
       '- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n'
+      '- If the user corrects the requested architecture or deliverable, apply the correction before continuing implementation or verification.\n'
+      '- If a tool reports that a file already has the requested content, inspect the next unfinished step instead of repeating the write.\n'
       '\n'
       'The project root is: $root. Relative tool paths resolve against it.';
 }
@@ -384,6 +387,20 @@ class SessionRunner {
         await store.persist(session);
 
         if (calls.isEmpty) {
+          if (finish == 'length') {
+            lengthStreak++;
+            if (lengthStreak >= 3) {
+              _appendError(
+                session,
+                'Response still truncated after two output token limit '
+                'continuations.',
+              );
+              return;
+            }
+            _appendSyntheticUser(session, _continueAfterOutputLimit);
+            await store.persist(session);
+            continue;
+          }
           final readFile = session.messages
               .skip(turnStart)
               .expand((message) => message.parts.whereType<ToolPart>())
@@ -422,27 +439,13 @@ class SessionRunner {
             await store.persist(session);
             continue;
           }
-          if ((textPart?.text.trim().isEmpty ?? true) && finish != 'length') {
+          if (textPart?.text.trim().isEmpty ?? true) {
             _appendError(
               session,
               'The model returned an empty response. Try another model or start a new session.',
             );
             await store.persist(session);
             return;
-          }
-          if (finish == 'length') {
-            lengthStreak++;
-            if (lengthStreak >= 3) {
-              _appendError(
-                session,
-                'Response still truncated after two output token limit '
-                'continuations.',
-              );
-              return;
-            }
-            _appendSyntheticUser(session, _continueAfterOutputLimit);
-            await store.persist(session);
-            continue;
           }
           return; // Completed.
         }
