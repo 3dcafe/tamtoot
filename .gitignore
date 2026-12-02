@@ -56,3 +56,4 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 .tamtoot/opencode.json
+/.vs
