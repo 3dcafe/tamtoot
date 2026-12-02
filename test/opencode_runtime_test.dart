@@ -319,45 +319,120 @@ void main() {
     },
   );
 
-  test('stops repeated unchanged writes to the same file', () async {
-    final file = File('${root.path}/helpers.php');
-    await file.writeAsString('<?php');
-    late ScriptClient client;
-    client = ScriptClient((_) {
-      final attempt = client.requests.length;
-      return [
-        LlmToolCallEvent(
-          LlmToolCall(
-            id: 'write-$attempt',
-            name: 'write',
-            arguments: {
-              'path': attempt.isEven ? file.path : 'helpers.php',
-              'content': '<?php',
-            },
+  for (final recover in [true, false]) {
+    test(
+      'repeated unchanged writes give one recovery attempt (recover: $recover)',
+      () async {
+        final file = File('${root.path}/helpers.php');
+        await file.writeAsString('<?php');
+        late ScriptClient client;
+        client = ScriptClient((request) {
+          final attempt = client.requests.length;
+          if (attempt == 4) {
+            expect(request.messages.last.text, contains('unfinished step'));
+            if (recover) {
+              return [
+                LlmToolCallEvent(
+                  LlmToolCall(
+                    id: 'verify',
+                    name: 'read',
+                    arguments: {'path': file.path},
+                  ),
+                ),
+                LlmFinish('tool-calls'),
+              ];
+            }
+          }
+          if (recover && attempt == 5) {
+            expect(request.messages.last.toolName, 'read');
+            return [LlmTextDelta('Проверил файл.'), LlmFinish('stop')];
+          }
+          return [
+            LlmToolCallEvent(
+              LlmToolCall(
+                id: 'write-$attempt',
+                name: 'write',
+                arguments: {
+                  'path': attempt.isEven ? file.path : 'helpers.php',
+                  'content': '<?php',
+                },
+              ),
+            ),
+            LlmFinish('tool-calls'),
+          ];
+        });
+
+        await run(
+          SessionRunner(
+            root: root.path,
+            config: config,
+            store: store,
+            client: client,
           ),
+          'Доработай плагин.',
+        );
+
+        expect(client.requests, hasLength(recover ? 5 : 6));
+        expect(
+          session.messages.where((message) => message.synthetic),
+          hasLength(1),
+        );
+        expect(session.messages.last.diagnostic, !recover);
+        expect(
+          session.messages.last.parts.whereType<TextPart>().single.text,
+          contains(recover ? 'Проверил файл.' : 'after a recovery attempt'),
+        );
+        expect(await file.readAsString(), '<?php');
+      },
+    );
+  }
+
+  test(
+    'advertises and runs the native shell, normalizing the POSIX bash alias',
+    () async {
+      final shell = Platform.isWindows ? 'Windows (cmd.exe /c)' : '/bin/sh -c';
+      final command = Platform.isWindows ? 'echo %OS%' : 'uname -s';
+      final output = Platform.isWindows
+          ? 'Windows_NT'
+          : Platform.isMacOS
+          ? 'Darwin'
+          : 'Linux';
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        if (client.requests.length == 1) {
+          expect(request.messages.first.text, contains(shell));
+          return [
+            LlmToolCallEvent(
+              LlmToolCall(
+                id: 'shell-1',
+                name: Platform.isWindows ? 'shell' : 'bash',
+                arguments: {'command': command},
+              ),
+            ),
+            LlmFinish('tool-calls'),
+          ];
+        }
+        expect(request.messages.last.toolName, 'shell');
+        expect(request.messages.last.text, contains(output));
+        expect(
+          request.messages[request.messages.length - 2].toolCalls.single.name,
+          'shell',
+        );
+        return [LlmTextDelta('Готово.'), LlmFinish('stop')];
+      });
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          client: client,
         ),
-        LlmFinish('tool-calls'),
-      ];
-    });
-
-    await run(
-      SessionRunner(
-        root: root.path,
-        config: config,
-        store: store,
-        client: client,
-      ),
-      'Доработай плагин.',
-    );
-
-    expect(client.requests, hasLength(3));
-    expect(session.messages.last.diagnostic, isTrue);
-    expect(
-      session.messages.last.parts.whereType<TextPart>().single.text,
-      contains('same file unchanged'),
-    );
-    expect(await file.readAsString(), '<?php');
-  });
+        'Проверь GameAssist.',
+      );
+      expect(client.requests, hasLength(2));
+      expect(session.messages.where((message) => message.diagnostic), isEmpty);
+    },
+  );
 
   test('deleted session cannot be resurrected by late persistence', () async {
     final pending = store.persist(session);

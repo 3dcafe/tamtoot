@@ -613,11 +613,23 @@ Tool _edit() => Tool(
 const _shellDefaultTimeoutMs = 2 * 60 * 1000;
 const _shellOutputCap = 30000;
 
+String get shellEnvironment {
+  if (Platform.isWindows) {
+    return 'Windows (cmd.exe /c). Use cmd.exe syntax and quote paths with '
+        'double quotes.';
+  }
+  if (Platform.isMacOS) {
+    return 'macOS (/bin/sh -c). Use POSIX shell syntax and macOS-compatible '
+        'flags for system utilities.';
+  }
+  return '${Platform.operatingSystem} (/bin/sh -c). Use POSIX shell syntax.';
+}
+
 Tool _shell() => Tool(
   name: 'shell',
   description:
       'Execute a shell command and return its output. Commands run on '
-      '${Platform.isMacOS ? 'macOS' : Platform.isWindows ? 'Windows' : Platform.operatingSystem}. '
+      '$shellEnvironment '
       'Quote file paths containing spaces or special characters. Prefer '
       'dedicated tools over shell commands when possible. When output is '
       'large, the full result is saved to a file and a truncated preview is '
@@ -653,7 +665,7 @@ Tool _shell() => Tool(
     final timeoutMs = (input['timeout'] as num?)?.toInt() ?? _shellDefaultTimeoutMs;
 
     final process = await Process.start(
-      Platform.isWindows ? 'cmd' : '/bin/sh',
+      Platform.isWindows ? 'cmd.exe' : '/bin/sh',
       Platform.isWindows ? ['/c', command] : ['-c', command],
       workingDirectory: workdir,
     );

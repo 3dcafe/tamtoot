@@ -72,6 +72,7 @@ String _systemPrompt(List<Tool> tools, String root) {
   final names = [for (final tool in tools) tool.name];
   final guidance = <String>[
     if (names.contains('shell')) ...[
+      '- Call the shell tool by its registered name: shell. Host environment: $shellEnvironment',
       '- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.',
       '- Do not chain shell commands with separators like `echo "====";` or `printf \'---\'`; the output becomes noisy in a way that makes the user\'s side of the conversation worse.',
     ],
@@ -207,6 +208,7 @@ class SessionRunner {
       var toolErrors = 0;
       String? unchangedWritePath;
       var unchangedWrites = 0;
+      var recoveredFromWriteLoop = false;
       final reads = <String, int>{};
       var lengthStreak = 0;
       int? ollamaOutputTokens;
@@ -301,7 +303,17 @@ class SessionRunner {
                   }
                   reasoningPart!.text += text;
                   livePersist();
-                case LlmToolCallEvent(:final call):
+                case LlmToolCallEvent(call: final incoming):
+                  final call = !Platform.isWindows &&
+                          incoming.name == 'bash' &&
+                          activeTools.any((tool) => tool.name == 'shell') &&
+                          !activeTools.any((tool) => tool.name == 'bash')
+                      ? LlmToolCall(
+                          id: incoming.id,
+                          name: 'shell',
+                          arguments: incoming.arguments,
+                        )
+                      : incoming;
                   outputStarted = true;
                   calls.add(call);
                   assistant.parts.add(
@@ -581,14 +593,27 @@ class SessionRunner {
             return;
           }
         }
-        if (unchangedWrites >= 3) {
-          _appendError(
+        if (unchangedWrites >= 3 && !maxStepsEntered) {
+          if (recoveredFromWriteLoop) {
+            _appendError(
+              session,
+              'Stopped after repeated writes left the same file unchanged, '
+              'including after a recovery attempt. The task may be incomplete.',
+            );
+            await store.persist(session);
+            return;
+          }
+          recoveredFromWriteLoop = true;
+          unchangedWrites = 0;
+          _appendSyntheticUser(
             session,
-            'Stopped after three consecutive writes left the same file unchanged. '
-            'The task may be incomplete.',
+            '<system-reminder>Repeated writes left the same file unchanged. '
+            'Treat those writes as complete. Use read to inspect the relevant '
+            'source file or run a targeted verification, then take the next '
+            'unfinished step from the latest user request. If you cannot '
+            'continue, report what remains.</system-reminder>',
           );
           await store.persist(session);
-          return;
         }
         if (maxStepsEntered) {
           _appendError(session, 'Action budget reached; execution stopped.');
