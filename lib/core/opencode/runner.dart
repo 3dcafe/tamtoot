@@ -205,9 +205,12 @@ class SessionRunner {
       var step = 0;
       var actions = 0;
       var toolErrors = 0;
+      String? unchangedWritePath;
+      var unchangedWrites = 0;
       final reads = <String, int>{};
       var lengthStreak = 0;
       int? ollamaOutputTokens;
+      var omitEarlierTurns = false;
       var maxStepsEntered = false;
       while (true) {
         if (cancelled) return;
@@ -226,7 +229,12 @@ class SessionRunner {
           );
           return;
         }
-        final transcript = _transcript(session, activeTools);
+        final transcript = _transcript(
+          omitEarlierTurns
+              ? session.messages.skip(turnStart - 1)
+              : session.messages,
+          activeTools,
+        );
         if (stepLimitReached) {
           // Ported from runner/llm.ts: the boundary prompt rides as an
           // assistant message with tools disabled.
@@ -408,6 +416,9 @@ class SessionRunner {
             if (emptyOllamaTruncation) {
               // No visible output to continue. Retry the original transcript
               // with more room for reasoning and the answer.
+              if (lengthStreak == 2 && mode == AgentMode.agent) {
+                omitEarlierTurns = true;
+              }
               final provider = resolved.provider;
               final current = ollamaOutputTokens ?? provider.outputTokens;
               ollamaOutputTokens = math.max(
@@ -497,6 +508,7 @@ class SessionRunner {
             await store.persist(session);
             return;
           }
+          String? unchangedPath;
           try {
             if (maxStepsEntered) {
               throw const ToolFailure('Action budget reached.');
@@ -530,6 +542,7 @@ class SessionRunner {
               call.arguments,
               ToolContext(root: root, sessionId: session.id, callId: call.id),
             );
+            unchangedPath = result.metadata['unchangedWritePath'] as String?;
             toolErrors = 0;
             part.state
               ..status = 'completed'
@@ -551,6 +564,12 @@ class SessionRunner {
               ..status = 'error'
               ..error = 'Tool failed: $e';
           }
+          unchangedWrites = unchangedPath == null
+              ? 0
+              : unchangedPath == unchangedWritePath
+              ? unchangedWrites + 1
+              : 1;
+          unchangedWritePath = unchangedPath;
           if (part.state.status == 'error') toolErrors++;
           await store.persist(session);
           if (toolErrors >= 3) {
@@ -561,6 +580,15 @@ class SessionRunner {
             await store.persist(session);
             return;
           }
+        }
+        if (unchangedWrites >= 3) {
+          _appendError(
+            session,
+            'Stopped after three consecutive writes left the same file unchanged. '
+            'The task may be incomplete.',
+          );
+          await store.persist(session);
+          return;
         }
         if (maxStepsEntered) {
           _appendError(session, 'Action budget reached; execution stopped.');
@@ -580,11 +608,14 @@ class SessionRunner {
   /// Conversation → provider messages, ported from to-llm-message.ts
   /// (attachments and provider metadata are out of scope for this port;
   /// reasoning history is not sent back to the provider).
-  List<LlmMessage> _transcript(AgentSession session, List<Tool> activeTools) {
+  List<LlmMessage> _transcript(
+    Iterable<ChatMessage> history,
+    List<Tool> activeTools,
+  ) {
     final messages = <LlmMessage>[
       LlmMessage(role: 'system', text: _systemPrompt(activeTools, root)),
     ];
-    for (final message in session.messages) {
+    for (final message in history) {
       // Diagnostics never re-enter the prompt; neither do legacy error
       // notes saved before the diagnostic flag existed (an assistant
       // message that failed and carries only "⚠" text).

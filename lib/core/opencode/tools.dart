@@ -268,7 +268,10 @@ Tool _write() => Tool(
       final existing = await file.readAsBytes();
       if (existing.length == bytes.length &&
           existing.indexed.every((entry) => entry.$2 == bytes[entry.$1])) {
-        return ToolResult('File already has the requested content: $path');
+        return ToolResult(
+          'File already has the requested content: $path',
+          metadata: {'unchangedWritePath': resolved.absolute},
+        );
       }
     }
     await file.parent.create(recursive: true);

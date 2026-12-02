@@ -263,10 +263,16 @@ void main() {
   );
 
   test(
-    'Ollama retries invisible truncation using the configured budget',
+    'Ollama retries invisible truncation and shortens the final retry',
     () async {
       const task =
           'Доработай WordPress-плагин. URL загрузки меняется в админке.';
+      final earlierRequest = ChatMessage(
+        id: 'earlier-user',
+        role: 'user',
+        parts: [TextPart('Предыдущая задача')],
+      );
+      session.messages.add(earlierRequest);
       final provider = ProviderConfig(
         id: 'ollama',
         type: 'ollama',
@@ -282,6 +288,7 @@ void main() {
         );
         expect(request.messages.map((message) => message.role), [
           'system',
+          if (attempt < 3) 'user',
           'user',
         ]);
         expect(request.messages.last.text, task);
@@ -303,6 +310,7 @@ void main() {
       );
 
       expect(client.requests, hasLength(3));
+      expect(session.messages.first, same(earlierRequest));
       expect(session.messages.where((message) => message.synthetic), isEmpty);
       expect(
         session.messages.last.parts.whereType<TextPart>().single.text,
@@ -310,6 +318,46 @@ void main() {
       );
     },
   );
+
+  test('stops repeated unchanged writes to the same file', () async {
+    final file = File('${root.path}/helpers.php');
+    await file.writeAsString('<?php');
+    late ScriptClient client;
+    client = ScriptClient((_) {
+      final attempt = client.requests.length;
+      return [
+        LlmToolCallEvent(
+          LlmToolCall(
+            id: 'write-$attempt',
+            name: 'write',
+            arguments: {
+              'path': attempt.isEven ? file.path : 'helpers.php',
+              'content': '<?php',
+            },
+          ),
+        ),
+        LlmFinish('tool-calls'),
+      ];
+    });
+
+    await run(
+      SessionRunner(
+        root: root.path,
+        config: config,
+        store: store,
+        client: client,
+      ),
+      'Доработай плагин.',
+    );
+
+    expect(client.requests, hasLength(3));
+    expect(session.messages.last.diagnostic, isTrue);
+    expect(
+      session.messages.last.parts.whereType<TextPart>().single.text,
+      contains('same file unchanged'),
+    );
+    expect(await file.readAsString(), '<?php');
+  });
 
   test('deleted session cannot be resurrected by late persistence', () async {
     final pending = store.persist(session);
