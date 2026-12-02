@@ -262,6 +262,55 @@ void main() {
     },
   );
 
+  test(
+    'Ollama retries invisible truncation using the configured budget',
+    () async {
+      const task =
+          'Доработай WordPress-плагин. URL загрузки меняется в админке.';
+      final provider = ProviderConfig(
+        id: 'ollama',
+        type: 'ollama',
+        baseURL: 'http://localhost',
+        outputTokens: 8192,
+      );
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final attempt = client.requests.length;
+        expect(
+          request.ollamaOutputTokens ?? request.provider.outputTokens,
+          [8192, 10240, 12288][attempt - 1],
+        );
+        expect(request.messages.map((message) => message.role), [
+          'system',
+          'user',
+        ]);
+        expect(request.messages.last.text, task);
+        return attempt < 3
+            ? [LlmReasoningDelta('Варианты реализации'), LlmFinish('length')]
+            : [LlmTextDelta('Готово.'), LlmFinish('stop')];
+      });
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: OpencodeConfig(
+            selectedModel: 'ollama/test',
+            providers: {'ollama': provider},
+          ),
+          store: store,
+          client: client,
+        ),
+        task,
+      );
+
+      expect(client.requests, hasLength(3));
+      expect(session.messages.where((message) => message.synthetic), isEmpty);
+      expect(
+        session.messages.last.parts.whereType<TextPart>().single.text,
+        'Готово.',
+      );
+    },
+  );
+
   test('deleted session cannot be resurrected by late persistence', () async {
     final pending = store.persist(session);
     await store.delete(session.id);

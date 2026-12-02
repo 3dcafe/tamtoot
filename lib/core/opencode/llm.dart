@@ -197,6 +197,7 @@ class LlmRequest {
     required this.messages,
     this.tools = const [],
     this.toolChoice = 'auto',
+    this.ollamaOutputTokens,
   });
 
   final ProviderConfig provider;
@@ -207,6 +208,9 @@ class LlmRequest {
   /// `auto` | `none` (`none` is used after the max-steps boundary, ported
   /// from opencode's step-limit handling).
   final String toolChoice;
+
+  /// Per-attempt override for Ollama output-limit recovery.
+  final int? ollamaOutputTokens;
 }
 
 /// Short, sanitized error text for UI and history: never includes the
@@ -367,7 +371,7 @@ class LlmClient {
     final timeout = Duration(seconds: provider.timeoutSeconds);
     final options = {
       'num_ctx': provider.contextTokens,
-      'num_predict': provider.outputTokens,
+      'num_predict': request.ollamaOutputTokens ?? provider.outputTokens,
       if (provider.temperature != null) 'temperature': provider.temperature,
     };
     developer.log(

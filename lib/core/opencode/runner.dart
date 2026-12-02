@@ -207,6 +207,7 @@ class SessionRunner {
       var toolErrors = 0;
       final reads = <String, int>{};
       var lengthStreak = 0;
+      int? ollamaOutputTokens;
       var maxStepsEntered = false;
       while (true) {
         if (cancelled) return;
@@ -235,6 +236,7 @@ class SessionRunner {
           provider: resolved.provider,
           model: resolved.model,
           messages: transcript,
+          ollamaOutputTokens: ollamaOutputTokens,
           tools: activeTools.map((tool) => tool.definition()).toList(),
           toolChoice: maxStepsEntered || mode == AgentMode.chat
               ? 'none'
@@ -383,7 +385,13 @@ class SessionRunner {
           return;
         }
 
+        final emptyOllamaTruncation =
+            resolved.provider.type == 'ollama' &&
+            finish == 'length' &&
+            calls.isEmpty &&
+            (textPart?.text.trim().isEmpty ?? true);
         assistant.finish = finish;
+        if (emptyOllamaTruncation) assistant.diagnostic = true;
         await store.persist(session);
 
         if (calls.isEmpty) {
@@ -397,8 +405,19 @@ class SessionRunner {
               );
               return;
             }
-            _appendSyntheticUser(session, _continueAfterOutputLimit);
-            await store.persist(session);
+            if (emptyOllamaTruncation) {
+              // No visible output to continue. Retry the original transcript
+              // with more room for reasoning and the answer.
+              final provider = resolved.provider;
+              final current = ollamaOutputTokens ?? provider.outputTokens;
+              ollamaOutputTokens = math.max(
+                current,
+                math.min(current + 2048, provider.contextTokens),
+              );
+            } else {
+              _appendSyntheticUser(session, _continueAfterOutputLimit);
+              await store.persist(session);
+            }
             continue;
           }
           final readFile = session.messages
@@ -450,6 +469,7 @@ class SessionRunner {
           return; // Completed.
         }
         lengthStreak = 0;
+        ollamaOutputTokens = null;
 
         // Execute the requested tools, then loop so the model sees results.
         // Each call already has a `pending` part from the stream; flip it to
