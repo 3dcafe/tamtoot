@@ -530,17 +530,34 @@ class _AgentPanelState extends State<AgentPanel> {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Expanded(
-                child: TextField(
-                  controller: _input,
-                  minLines: 1,
-                  maxLines: 6,
-                  enabled: _api != null,
-                  decoration: const InputDecoration(
-                    hintText: 'Message the agent…',
-                    isDense: true,
-                    border: OutlineInputBorder(),
+                child: Focus(
+                  canRequestFocus: false,
+                  onKeyEvent: (_, event) {
+                    final keyboard = HardwareKeyboard.instance;
+                    if ((event.logicalKey != LogicalKeyboardKey.enter &&
+                            event.logicalKey != LogicalKeyboardKey.numpadEnter) ||
+                        keyboard.isShiftPressed ||
+                        keyboard.isControlPressed ||
+                        keyboard.isAltPressed ||
+                        keyboard.isMetaPressed ||
+                        _input.value.isComposingRangeValid) {
+                      return KeyEventResult.ignored;
+                    }
+                    if (event is KeyDownEvent) unawaited(_send());
+                    return KeyEventResult.handled;
+                  },
+                  child: TextField(
+                    controller: _input,
+                    minLines: 1,
+                    maxLines: 6,
+                    textInputAction: TextInputAction.newline,
+                    enabled: _api != null,
+                    decoration: const InputDecoration(
+                      hintText: 'Message the agent…',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
                   ),
-                  onSubmitted: (_) => _send(),
                 ),
               ),
               const SizedBox(width: 8),

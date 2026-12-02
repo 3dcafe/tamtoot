@@ -71,39 +71,37 @@ String _systemPrompt(List<Tool> tools, String root) {
   }
   final names = [for (final tool in tools) tool.name];
   final guidance = <String>[
-    if (names.contains('shell')) ...[
-      '- Call the shell tool by its registered name: shell. Host environment: $shellEnvironment',
-      '- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.',
-      '- Do not chain shell commands with separators like `echo "====";` or `printf \'---\'`; the output becomes noisy in a way that makes the user\'s side of the conversation worse.',
-    ],
-    if (names.contains('update_plan'))
-      '- For multi-step changes, use update_plan to record a short plan with a verification step. Update it when a step changes status, then continue with the actual tools.',
-    if (names.contains('write'))
-      '- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.',
+    if (names.contains('glob'))
+      '- glob finds file paths by pattern.',
+    if (names.contains('grep'))
+      '- grep finds text and symbols in project files.',
+    if (names.contains('read'))
+      '- read opens known paths and gives the exact text to use for edits.',
     if (names.contains('edit'))
-      '- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence.',
+      '- edit changes a specific section. Use exact old text with enough context to match once.',
+    if (names.contains('write'))
+      '- write creates a file or replaces its entire contents.',
+    if (names.contains('shell'))
+      '- shell runs project checks or commands that need the system shell. Host: $shellEnvironment',
+    if (names.contains('update_plan'))
+      '- update_plan tracks multi-step work. Update it when a step changes status.',
   ].join('\n');
-  return 'You are an AI agent running in Tamtoot, a coding agent harness. '
-      'Help the user accomplish their goals using the tools you have available.\n'
+  return 'You are Tamtoot, a coding agent. Complete the latest user request using the available tools.\n'
+      'Follow <system-reminder> instructions from the harness.\n'
       '\n'
-      '# Harness\n'
-      '- Responses are rendered as GitHub-flavored Markdown.\n'
-      '- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\n'
-      '- Prefer parallelizing independent tool calls.\n'
+      '# Tools\n'
       '$guidance\n'
       '\n'
-      '# Communication\n'
-      '- Use clear file paths when referring to files.\n'
-      '- Keep responses clear and concise, and avoid unnecessary technical jargon.\n'
-      '- Respond in the user’s language. Ground project claims in files actually read.\n'
-      '- Use project files to establish existing frameworks and dependencies. For requested changes, write the needed code. Report verification only when a tool actually ran it.\n'
-      '- For repository questions, inspect README.md first, then relevant source. For changes: investigate, edit, verify, and report the result.\n'
-      '\n'
-      '# Working in codebases\n'
-      '- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n'
-      '- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n'
-      '- If the user corrects the requested architecture or deliverable, apply the correction before continuing implementation or verification.\n'
-      '- If a tool reports that a file already has the requested content, inspect the next unfinished step instead of repeating the write.\n'
+      '# Workflow\n'
+      '1. If a request needs project work, start with the tool that gives you the next missing fact. '
+      'Open a known target directly. Search for an unknown path or symbol. Read README.md first for a project overview. '
+      'Batch independent calls where possible.\n'
+      '2. Use the actual tool results to decide the next action. Reuse an existing result until the relevant state changes. '
+      'For a narrow change, work directly. For a multi-step task, track the work and verification in a plan when available.\n'
+      '3. Make the smallest change that satisfies the request. Preserve unrelated work and follow existing project conventions. '
+      'If a tool fails, use its error to correct the next call.\n'
+      '4. Check the changed lines or run the relevant project check. Continue while an in-scope step can advance the task. '
+      'Report what changed and what was verified in the user’s language. Claim only work supported by tool results.\n'
       '\n'
       'The project root is: $root. Relative tool paths resolve against it.';
 }
@@ -213,6 +211,7 @@ class SessionRunner {
       var recoveredFromToolLoop = false;
       final reads = <String, int>{};
       var lengthStreak = 0;
+      var streamContinuations = 0;
       int? ollamaOutputTokens;
       var omitEarlierTurns = false;
       var maxStepsEntered = false;
@@ -234,10 +233,10 @@ class SessionRunner {
           return;
         }
         final transcript = _transcript(
-          omitEarlierTurns
-              ? session.messages.skip(turnStart - 1)
-              : session.messages,
+          session.messages,
           activeTools,
+          currentTurnIndex: turnStart - 1,
+          omitEarlierTurns: omitEarlierTurns,
         );
         if (stepLimitReached) {
           // Ported from runner/llm.ts: the boundary prompt rides as an
@@ -353,12 +352,14 @@ class SessionRunner {
           if (failure!.isContextOverflow) break;
           final decision = retry.decide(failure!);
           if (decision == null) break;
-          if (outputStarted) {
+          if (outputStarted && streamContinuations < 2) {
+            streamContinuations++;
             // Interrupted mid-stream: keep the partial message and continue
             // from it on the next step (Outcome.Continue in opencode).
             finish = 'interrupted';
             break;
           }
+          if (outputStarted) break;
           await Future<void>.delayed(Duration(milliseconds: decision.delayMs));
           if (cancelled) break;
         }
@@ -368,6 +369,17 @@ class SessionRunner {
           _settleUnsettledTools(session, 'Tool execution interrupted');
           await store.persist(session);
           return;
+        }
+
+        if (finish == 'interrupted') {
+          assistant.finish = 'error';
+          // Calls in an interrupted response were never executed. Remove
+          // their pending entries before asking the model to continue.
+          assistant.parts.removeWhere((part) => part is ToolPart);
+          if (textPart?.text.trim().isEmpty ?? true) assistant.diagnostic = true;
+          _appendSyntheticUser(session, _continueAfterIncompleteStream);
+          await store.persist(session);
+          continue;
         }
 
         if (failure != null && !outputStarted) {
@@ -390,13 +402,6 @@ class SessionRunner {
           _appendError(session, briefError(failure!));
           unawaited(_logDiagnostic(session, failure!));
           return;
-        }
-
-        if (finish == 'interrupted') {
-          assistant.finish = 'error';
-          _appendSyntheticUser(session, _continueAfterIncompleteStream);
-          await store.persist(session);
-          continue;
         }
 
         if (finish == 'unknown') {
@@ -445,14 +450,16 @@ class SessionRunner {
             }
             continue;
           }
-          final readFile = session.messages
+          final accessedFile = session.messages
               .skip(turnStart)
               .expand((message) => message.parts.whereType<ToolPart>())
               .any(
                 (part) =>
-                    part.tool == 'read' &&
                     part.state.status == 'completed' &&
-                    (part.state.output ?? '').startsWith('Read file '),
+                    ((part.tool == 'read' &&
+                            (part.state.output ?? '').startsWith('Read file ')) ||
+                        part.tool == 'write' ||
+                        part.tool == 'edit'),
               );
           final refusesAccess = RegExp(
             r"cannot (?:directly )?access|can't (?:directly )?access|не (?:могу|имею).*доступ",
@@ -460,7 +467,7 @@ class SessionRunner {
           ).hasMatch(textPart?.text ?? '');
           if (mode == AgentMode.agent &&
               !maxStepsEntered &&
-              !readFile &&
+              !accessedFile &&
               (repositoryTask || refusesAccess)) {
             // A fluent answer is not evidence of repository access. A single
             // recovery turn must use the same native tool execution pipeline.
@@ -468,7 +475,7 @@ class SessionRunner {
             if (groundingRetried) {
               _appendError(
                 session,
-                'The model did not read a project file. No repository analysis was verified.',
+                'The model did not establish access to a project file.',
               );
               await store.persist(session);
               return;
@@ -476,9 +483,10 @@ class SessionRunner {
             groundingRetried = true;
             _appendSyntheticUser(
               session,
-              'Use the available native read tool now: read README.md relative to the project root. '
-              'If it is missing, read the root directory and inspect an existing source file. '
-              'Answer the original question in the user’s language using only successful tool results.',
+              'Use the native project tools to continue the latest request. '
+              'Read the named file directly, or use glob or grep to find it first. '
+              'For a project overview, start with README.md. '
+              'Complete the requested work and verify the result.',
             );
             await store.persist(session);
             continue;
@@ -649,13 +657,20 @@ class SessionRunner {
   /// (attachments and provider metadata are out of scope for this port;
   /// reasoning history is not sent back to the provider).
   List<LlmMessage> _transcript(
-    Iterable<ChatMessage> history,
-    List<Tool> activeTools,
-  ) {
+    List<ChatMessage> history,
+    List<Tool> activeTools, {
+    required int currentTurnIndex,
+    required bool omitEarlierTurns,
+  }) {
     final messages = <LlmMessage>[
       LlmMessage(role: 'system', text: _systemPrompt(activeTools, root)),
     ];
-    for (final message in history) {
+    final seenOutputs = <(String, String)>{};
+    final start = omitEarlierTurns ? currentTurnIndex : 0;
+    for (var index = start; index < history.length; index++) {
+      final message = history[index];
+      final earlierTurn = index < currentTurnIndex;
+      if (earlierTurn && message.synthetic) continue;
       // Diagnostics never re-enter the prompt; neither do legacy error
       // notes saved before the diagnostic flag existed (an assistant
       // message that failed and carries only "⚠" text).
@@ -676,6 +691,14 @@ class SessionRunner {
       if (message.role == 'user') {
         if (text.isNotEmpty) {
           messages.add(LlmMessage(role: 'user', text: text));
+        }
+        continue;
+      }
+      if (earlierTurn && activeTools.isNotEmpty) {
+        // Keep user decisions and assistant replies across turns. Old tool
+        // arguments and snapshots can be large and may describe stale files.
+        if (text.isNotEmpty) {
+          messages.add(LlmMessage(role: 'assistant', text: text));
         }
         continue;
       }
@@ -703,14 +726,23 @@ class SessionRunner {
         ),
       );
       for (final part in terminal) {
+        final completed = part.state.status == 'completed';
+        var output = completed
+            ? (part.state.output ?? '')
+            : 'Error: ${part.state.error ?? 'unknown error'}';
+        if (completed &&
+            (part.tool == 'read' || part.tool == 'shell') &&
+            output.length > 200 &&
+            !seenOutputs.add((part.tool, output))) {
+          output = 'Output is identical to an earlier ${part.tool} result '
+              'in this turn. Use the existing result.';
+        }
         messages.add(
           LlmMessage(
             role: 'tool',
             toolCallId: part.callId,
             toolName: part.tool,
-            text: part.state.status == 'completed'
-                ? (part.state.output ?? '')
-                : 'Error: ${part.state.error ?? 'unknown error'}',
+            text: output,
           ),
         );
       }

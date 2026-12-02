@@ -10,13 +10,15 @@ import 'package:tamtoot/core/opencode/runner.dart';
 import 'package:tamtoot/core/opencode/session.dart';
 
 class ScriptClient extends LlmClient {
-  ScriptClient(this.respond);
+  ScriptClient(this.respond, {this.failFirstStream});
+  final LlmException? failFirstStream;
   final List<LlmEvent> Function(LlmRequest) respond;
   final requests = <LlmRequest>[];
   @override
   Stream<LlmEvent> stream(LlmRequest request) async* {
     requests.add(request);
     yield* Stream.fromIterable(respond(request));
+    if (requests.length == 1 && failFirstStream != null) throw failFirstStream!;
   }
 }
 
@@ -438,10 +440,52 @@ void main() {
     'identical shell output triggers recovery before the action budget',
     () async {
       final file = File('${root.path}/admin.php');
-      await file.writeAsString('<?php');
+      final snapshot = '<?php // ${'x' * 250}';
+      await file.writeAsString(snapshot);
+      final previousTool = ToolPart(
+        callId: 'old-read',
+        tool: 'read',
+        state: ToolState(status: 'completed', output: 'OLD SNAPSHOT'),
+      );
+      session.messages.addAll([
+        ChatMessage(
+          id: 'old-question',
+          role: 'user',
+          parts: [TextPart('Предыдущая задача')],
+        ),
+        ChatMessage(id: 'old-tool', role: 'assistant', parts: [previousTool]),
+        ChatMessage(
+          id: 'old-answer',
+          role: 'assistant',
+          parts: [TextPart('Предыдущий ответ')],
+        ),
+      ]);
       late ScriptClient client;
       client = ScriptClient((request) {
         final attempt = client.requests.length;
+        expect(
+          request.messages.any(
+            (message) => message.text.contains('OLD SNAPSHOT'),
+          ),
+          isFalse,
+        );
+        expect(
+          request.messages.any((message) => message.text == 'Предыдущий ответ'),
+          isTrue,
+        );
+        if (attempt == 3) {
+          expect(
+            request.messages
+                .where((message) => message.role == 'tool')
+                .first
+                .text,
+            snapshot,
+          );
+          expect(
+            request.messages.last.text,
+            contains('identical to an earlier'),
+          );
+        }
         if (attempt == 4) {
           expect(request.messages.last.text, contains('identical output'));
           return [
@@ -486,6 +530,7 @@ void main() {
       );
 
       expect(client.requests, hasLength(5));
+      expect(previousTool.state.output, 'OLD SNAPSHOT');
       expect(session.messages.where((message) => message.diagnostic), isEmpty);
       expect(await file.readAsString(), '<?php // updated');
     },
@@ -544,12 +589,62 @@ void main() {
           store: store,
           client: client,
         ),
-        'Создай hello.txt.',
+        'Создай файл hello.txt.',
       );
 
       expect(await File('${root.path}/hello.txt').readAsString(), 'hello');
       expect(client.requests, hasLength(3));
       expect(session.messages.where((message) => message.diagnostic), isEmpty);
+    },
+  );
+
+  test(
+    'a retryable stream interruption preserves text and discards unexecuted calls',
+    () async {
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        if (client.requests.length == 1) {
+          return [
+            LlmTextDelta('Проверяю.'),
+            LlmToolCallEvent(
+              LlmToolCall(
+                id: 'unconfirmed-write',
+                name: 'write',
+                arguments: {'path': 'unexpected.txt', 'content': 'unexpected'},
+              ),
+            ),
+          ];
+        }
+        expect(request.messages.last.text, contains('interrupted'));
+        expect(request.messages[request.messages.length - 2].text, 'Проверяю.');
+        expect(
+          request.messages.expand((message) => message.toolCalls),
+          isEmpty,
+        );
+        return [LlmTextDelta('Продолжил.'), LlmFinish('stop')];
+      }, failFirstStream: LlmException('Connection dropped', retryable: true));
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          client: client,
+        ),
+        'Продолжай.',
+      );
+
+      expect(client.requests, hasLength(2));
+      expect(await File('${root.path}/unexpected.txt').exists(), isFalse);
+      expect(
+        session.messages
+            .expand((message) => message.parts)
+            .whereType<ToolPart>(),
+        isEmpty,
+      );
+      expect(
+        session.messages.last.parts.whereType<TextPart>().single.text,
+        'Продолжил.',
+      );
     },
   );
 
