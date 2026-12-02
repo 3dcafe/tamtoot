@@ -104,8 +104,52 @@ Map<String, dynamic> _object(Map<String, dynamic> properties, List<String> requi
 typedef _Match = ({int start, int end});
 typedef _ReplaceFn = String Function(_Match);
 
-/// The default coding tool set: read, write, edit, shell, glob, grep.
-List<Tool> defaultTools() => [_read(), _write(), _edit(), _shell(), _glob(), _grep()];
+List<Tool> defaultTools() => [
+  _read(), _write(), _edit(), _shell(), _glob(), _grep(), _updatePlan(),
+];
+
+Tool _updatePlan() => Tool(
+  name: 'update_plan',
+  description:
+      'Record the current plan for a multi-step task. Send the full plan '
+      'each time. Keep at most one step in progress and mark a step complete '
+      'after the work or verification succeeds.',
+  parameters: _object({
+    'plan': {
+      'type': 'array',
+      'minItems': 1,
+      'maxItems': 8,
+      'items': _object({
+        'step': {'type': 'string', 'description': 'A short, verifiable step'},
+        'status': {
+          'type': 'string',
+          'enum': ['pending', 'in_progress', 'completed'],
+        },
+      }, ['step', 'status']),
+    },
+  }, ['plan']),
+  execute: (input, context) async {
+    final plan = input['plan'];
+    if (plan is! List || plan.isEmpty || plan.length > 8) {
+      throw const ToolFailure('Provide a plan with one to eight steps.');
+    }
+    final lines = <String>[];
+    var inProgress = 0;
+    for (final item in plan) {
+      final step = item is Map ? item['step'] : null;
+      final status = item is Map ? item['status'] : null;
+      if (step is! String || step.trim().isEmpty || step.length > 200 ||
+          !const ['pending', 'in_progress', 'completed'].contains(status)) {
+        throw const ToolFailure('Each step needs a short description and a valid status.');
+      }
+      if (status == 'in_progress' && ++inProgress > 1) {
+        throw const ToolFailure('Only one step may be in progress.');
+      }
+      lines.add('- [$status] ${step.trim()}');
+    }
+    return ToolResult('Current plan:\n${lines.join('\n')}');
+  },
+);
 
 // --------------------------------------------------------------------- read
 

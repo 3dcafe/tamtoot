@@ -76,6 +76,8 @@ String _systemPrompt(List<Tool> tools, String root) {
       '- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.',
       '- Do not chain shell commands with separators like `echo "====";` or `printf \'---\'`; the output becomes noisy in a way that makes the user\'s side of the conversation worse.',
     ],
+    if (names.contains('update_plan'))
+      '- For multi-step changes, use update_plan to record a short plan with a verification step. Update it when a step changes status, then continue with the actual tools.',
     if (names.contains('write'))
       '- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.',
     if (names.contains('edit'))
@@ -94,7 +96,7 @@ String _systemPrompt(List<Tool> tools, String root) {
       '- Use clear file paths when referring to files.\n'
       '- Keep responses clear and concise, and avoid unnecessary technical jargon.\n'
       '- Respond in the user’s language. Ground project claims in files actually read.\n'
-      '- Never add frameworks, dependencies, file contents or verification claims not established by tool results. If a test command is documented, quote the command without guessing its underlying test framework.\n'
+      '- Use project files to establish existing frameworks and dependencies. For requested changes, write the needed code. Report verification only when a tool actually ran it.\n'
       '- For repository questions, inspect README.md first, then relevant source. For changes: investigate, edit, verify, and report the result.\n'
       '\n'
       '# Working in codebases\n'
@@ -206,9 +208,9 @@ class SessionRunner {
       var step = 0;
       var actions = 0;
       var toolErrors = 0;
-      String? unchangedWritePath;
-      var unchangedWrites = 0;
-      var recoveredFromWriteLoop = false;
+      ({String tool, Object input, String? output})? previousUnchangedCall;
+      var unchangedCalls = 0;
+      var recoveredFromToolLoop = false;
       final reads = <String, int>{};
       var lengthStreak = 0;
       int? ollamaOutputTokens;
@@ -520,7 +522,7 @@ class SessionRunner {
             await store.persist(session);
             return;
           }
-          String? unchangedPath;
+          ({String tool, Object input, String? output})? unchangedCall;
           try {
             if (maxStepsEntered) {
               throw const ToolFailure('Action budget reached.');
@@ -554,7 +556,19 @@ class SessionRunner {
               call.arguments,
               ToolContext(root: root, sessionId: session.id, callId: call.id),
             );
-            unchangedPath = result.metadata['unchangedWritePath'] as String?;
+            final unchangedPath = result.metadata['unchangedWritePath'];
+            if (unchangedPath is String) {
+              unchangedCall = (tool: 'write', input: unchangedPath, output: null);
+            } else if (call.name == 'shell' &&
+                result.metadata['exit'] == 0 &&
+                result.metadata['truncated'] == false &&
+                result.content.isNotEmpty) {
+              unchangedCall = (
+                tool: 'shell',
+                input: (call.arguments['command'], call.arguments['workdir']),
+                output: result.content,
+              );
+            }
             toolErrors = 0;
             part.state
               ..status = 'completed'
@@ -576,12 +590,12 @@ class SessionRunner {
               ..status = 'error'
               ..error = 'Tool failed: $e';
           }
-          unchangedWrites = unchangedPath == null
+          unchangedCalls = unchangedCall == null
               ? 0
-              : unchangedPath == unchangedWritePath
-              ? unchangedWrites + 1
+              : unchangedCall == previousUnchangedCall
+              ? unchangedCalls + 1
               : 1;
-          unchangedWritePath = unchangedPath;
+          previousUnchangedCall = unchangedCall;
           if (part.state.status == 'error') toolErrors++;
           await store.persist(session);
           if (toolErrors >= 3) {
@@ -593,25 +607,26 @@ class SessionRunner {
             return;
           }
         }
-        if (unchangedWrites >= 3 && !maxStepsEntered) {
-          if (recoveredFromWriteLoop) {
+        if (unchangedCalls >= 3 && !maxStepsEntered) {
+          final loop = previousUnchangedCall?.tool == 'shell'
+              ? 'The same shell command repeatedly returned identical output.'
+              : 'Repeated writes left the same file unchanged.';
+          if (recoveredFromToolLoop) {
             _appendError(
               session,
-              'Stopped after repeated writes left the same file unchanged, '
-              'including after a recovery attempt. The task may be incomplete.',
+              '$loop Stopped after a recovery attempt. The task may be incomplete.',
             );
             await store.persist(session);
             return;
           }
-          recoveredFromWriteLoop = true;
-          unchangedWrites = 0;
+          recoveredFromToolLoop = true;
+          unchangedCalls = 0;
           _appendSyntheticUser(
             session,
-            '<system-reminder>Repeated writes left the same file unchanged. '
-            'Treat those writes as complete. Use read to inspect the relevant '
-            'source file or run a targeted verification, then take the next '
-            'unfinished step from the latest user request. If you cannot '
-            'continue, report what remains.</system-reminder>',
+            '<system-reminder>$loop Use the tool result already in the '
+            'conversation and take a different action for the next unfinished '
+            'step from the latest user request. If you cannot continue, '
+            'report what remains.</system-reminder>',
           );
           await store.persist(session);
         }

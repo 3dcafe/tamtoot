@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tamtoot/core/opencode/engine.dart';
 import 'package:tamtoot/core/opencode/llm.dart';
 import 'package:tamtoot/core/opencode/message.dart';
+import 'package:tamtoot/core/opencode/tools.dart';
 
 class _MockOllama {
   _MockOllama({required this.responder});
@@ -71,44 +72,49 @@ ProviderConfig _provider(int port) => ProviderConfig(
 
 void main() {
   group('LlmClient transport', () {
-    test('sends Ollama profile options and preserves a length finish', () async {
-      final mock = _MockOllama(
-        responder: (_) => [
-          _ndjson({
-            'done': true,
-            'done_reason': 'length',
-            'prompt_eval_count': 17,
-            'eval_count': 8192,
-          }),
-        ],
-      );
-      final port = await mock.start();
-      addTearDown(mock.stop);
-      final provider = ProviderConfig.fromJson('ollama', {
-        'baseURL': 'http://127.0.0.1:$port',
-        'num_ctx': 32768,
-        'num_predict': 8192,
-        'temperature': 0.3,
-        'timeoutSeconds': 600,
-        'think': false,
-      });
+    test(
+      'sends Ollama profile options and preserves a length finish',
+      () async {
+        final mock = _MockOllama(
+          responder: (_) => [
+            _ndjson({
+              'done': true,
+              'done_reason': 'length',
+              'prompt_eval_count': 17,
+              'eval_count': 8192,
+            }),
+          ],
+        );
+        final port = await mock.start();
+        addTearDown(mock.stop);
+        final provider = ProviderConfig.fromJson('ollama', {
+          'baseURL': 'http://127.0.0.1:$port',
+          'num_ctx': 32768,
+          'num_predict': 8192,
+          'temperature': 0.3,
+          'timeoutSeconds': 600,
+          'think': false,
+        });
 
-      final events = await LlmClient()
-          .stream(LlmRequest(provider: provider, model: 'mimo-128k', messages: []))
-          .toList();
+        final events = await LlmClient()
+            .stream(
+              LlmRequest(provider: provider, model: 'mimo-128k', messages: []),
+            )
+            .toList();
 
-      final body = mock.capturedBodies.single;
-      expect(body['think'], isFalse);
-      expect(body['options'], {
-        'num_ctx': 32768,
-        'num_predict': 8192,
-        'temperature': 0.3,
-      });
-      final finish = events.whereType<LlmFinish>().single;
-      expect(finish.reason, 'length');
-      expect(finish.inputTokens, 17);
-      expect(finish.outputTokens, 8192);
-    });
+        final body = mock.capturedBodies.single;
+        expect(body['think'], isFalse);
+        expect(body['options'], {
+          'num_ctx': 32768,
+          'num_predict': 8192,
+          'temperature': 0.3,
+        });
+        final finish = events.whereType<LlmFinish>().single;
+        expect(finish.reason, 'length');
+        expect(finish.inputTokens, 17);
+        expect(finish.outputTokens, 8192);
+      },
+    );
 
     test('sends Russian Unicode as UTF-8 and completes', () async {
       const message = 'О чем этот проект? Ответь по-русски.';
@@ -141,24 +147,12 @@ void main() {
       expect(events.whereType<LlmFinish>().single.reason, 'stop');
     });
 
-    test('serializes all six tool definitions natively', () async {
+    test('serializes the default coding tools natively', () async {
       final mock = _MockOllama(responder: (_) => _textReply('ok'));
       final port = await mock.start();
       addTearDown(mock.stop);
 
-      final tools = [
-        for (final name in ['read', 'write', 'edit', 'shell', 'glob', 'grep'])
-          LlmToolDef(
-            name: name,
-            description: '$name tool',
-            parameters: {
-              'type': 'object',
-              'properties': {
-                'path': {'type': 'string'},
-              },
-            },
-          ),
-      ];
+      final tools = defaultTools().map((tool) => tool.definition()).toList();
       final request = LlmRequest(
         provider: _provider(port),
         model: 'qwen3:14b',
@@ -168,7 +162,6 @@ void main() {
       await for (final _ in LlmClient().stream(request)) {}
 
       final sent = mock.capturedBodies.single['tools'] as List;
-      expect(sent, hasLength(6));
       expect(sent.map((t) => t['function']['name']), [
         'read',
         'write',
@@ -176,6 +169,7 @@ void main() {
         'shell',
         'glob',
         'grep',
+        'update_plan',
       ]);
       expect(sent.first['function']['parameters']['type'], 'object');
     });

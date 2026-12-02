@@ -434,6 +434,125 @@ void main() {
     },
   );
 
+  test(
+    'identical shell output triggers recovery before the action budget',
+    () async {
+      final file = File('${root.path}/admin.php');
+      await file.writeAsString('<?php');
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final attempt = client.requests.length;
+        if (attempt == 4) {
+          expect(request.messages.last.text, contains('identical output'));
+          return [
+            LlmToolCallEvent(
+              LlmToolCall(
+                id: 'update',
+                name: 'write',
+                arguments: {'path': 'admin.php', 'content': '<?php // updated'},
+              ),
+            ),
+            LlmFinish('tool-calls'),
+          ];
+        }
+        if (attempt == 5) {
+          expect(request.messages.last.toolName, 'write');
+          return [LlmTextDelta('Готово.'), LlmFinish('stop')];
+        }
+        return [
+          LlmToolCallEvent(
+            LlmToolCall(
+              id: 'shell-$attempt',
+              name: 'shell',
+              arguments: {
+                'command': Platform.isWindows
+                    ? 'type admin.php'
+                    : 'cat admin.php',
+              },
+            ),
+          ),
+          LlmFinish('tool-calls'),
+        ];
+      });
+
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          client: client,
+        ),
+        'Доработай плагин.',
+      );
+
+      expect(client.requests, hasLength(5));
+      expect(session.messages.where((message) => message.diagnostic), isEmpty);
+      expect(await file.readAsString(), '<?php // updated');
+    },
+  );
+
+  test(
+    'native plan tool records steps in the session and lets work continue',
+    () async {
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        switch (client.requests.length) {
+          case 1:
+            expect(
+              request.tools.map((tool) => tool.name),
+              contains('update_plan'),
+            );
+            return [
+              LlmToolCallEvent(
+                LlmToolCall(
+                  id: 'plan',
+                  name: 'update_plan',
+                  arguments: {
+                    'plan': [
+                      {'step': 'Create hello.txt', 'status': 'in_progress'},
+                      {'step': 'Verify the output', 'status': 'pending'},
+                    ],
+                  },
+                ),
+              ),
+              LlmFinish('tool-calls'),
+            ];
+          case 2:
+            expect(request.messages.last.toolName, 'update_plan');
+            expect(
+              request.messages.last.text,
+              contains('[in_progress] Create hello.txt'),
+            );
+            return [
+              LlmToolCallEvent(
+                LlmToolCall(
+                  id: 'write-hello',
+                  name: 'write',
+                  arguments: {'path': 'hello.txt', 'content': 'hello'},
+                ),
+              ),
+              LlmFinish('tool-calls'),
+            ];
+          default:
+            return [LlmTextDelta('Готово.'), LlmFinish('stop')];
+        }
+      });
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          client: client,
+        ),
+        'Создай hello.txt.',
+      );
+
+      expect(await File('${root.path}/hello.txt').readAsString(), 'hello');
+      expect(client.requests, hasLength(3));
+      expect(session.messages.where((message) => message.diagnostic), isEmpty);
+    },
+  );
+
   test('deleted session cannot be resurrected by late persistence', () async {
     final pending = store.persist(session);
     await store.delete(session.id);
