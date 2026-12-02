@@ -656,9 +656,12 @@ Tool _shell() => Tool(
     );
     final stdout = StringBuffer();
     final stderr = StringBuffer();
+    final decoder = Platform.isWindows
+        ? systemEncoding.decoder
+        : const Utf8Decoder(allowMalformed: true);
     final done = Future.wait([
-      process.stdout.transform(utf8.decoder).forEach(stdout.write),
-      process.stderr.transform(utf8.decoder).forEach(stderr.write),
+      process.stdout.transform(decoder).forEach(stdout.write),
+      process.stderr.transform(decoder).forEach(stderr.write),
     ]);
 
     int? exitCode;

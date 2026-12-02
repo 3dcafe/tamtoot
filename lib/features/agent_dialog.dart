@@ -5,8 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
-import '../../app/ide_session.dart';
-import '../../core/opencode/engine.dart';
+import '../app/ide_session.dart';
+import '../core/opencode/engine.dart';
 
 /// Full-screen dialog hosting the opencode-backed agent panel.
 class AgentDialog extends StatelessWidget {
@@ -20,7 +20,11 @@ class AgentDialog extends StatelessWidget {
     child: SizedBox(
       width: 760,
       height: 660,
-      child: AgentPanel(session: session, visible: true),
+      child: AgentPanel(
+        session: session,
+        visible: true,
+        onClose: () => Navigator.of(context).pop(),
+      ),
     ),
   );
 }
@@ -31,10 +35,16 @@ class AgentDialog extends StatelessWidget {
 /// `lib/core/opencode`, ported from the opencode sources; no external CLI or
 /// server is required.
 class AgentPanel extends StatefulWidget {
-  const AgentPanel({super.key, required this.session, required this.visible});
+  const AgentPanel({
+    super.key,
+    required this.session,
+    required this.visible,
+    this.onClose,
+  });
 
   final IdeSession session;
   final bool visible;
+  final VoidCallback? onClose;
 
   @override
   State<AgentPanel> createState() => _AgentPanelState();
@@ -487,6 +497,8 @@ class _AgentPanelState extends State<AgentPanel> {
                 },
                 icon: const Icon(Icons.refresh, size: 18),
               ),
+              if (widget.onClose != null)
+                CloseButton(onPressed: widget.onClose),
             ],
           ),
         ),

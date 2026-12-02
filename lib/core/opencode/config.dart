@@ -118,6 +118,13 @@ class OpencodeConfig {
               'baseURL': entry.value.baseURL,
               if (entry.value.apiKey != null) 'apiKey': entry.value.apiKey,
               if (entry.value.think != null) 'think': entry.value.think,
+              if (entry.value.type == 'ollama') ...{
+                'num_ctx': entry.value.contextTokens,
+                'num_predict': entry.value.outputTokens,
+                'timeoutSeconds': entry.value.timeoutSeconds,
+                if (entry.value.temperature != null)
+                  'temperature': entry.value.temperature,
+              },
               if (entry.value.models.isNotEmpty) 'models': entry.value.models,
             },
         },
