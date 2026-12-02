@@ -71,6 +71,8 @@ String _systemPrompt(List<Tool> tools, String root) {
   final names = [for (final tool in tools) tool.name];
   final guidance = <String>[
     if (names.contains('shell')) ...[
+      if (Platform.isWindows)
+        '- The shell runs cmd.exe on Windows. Use cmd syntax; POSIX heredocs such as <<EOF are unsupported.',
       '- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.',
       '- Do not chain shell commands with separators like `echo "====";` or `printf \'---\'`; the output becomes noisy in a way that makes the user\'s side of the conversation worse.',
     ],
@@ -204,6 +206,8 @@ class SessionRunner {
       var toolErrors = 0;
       final reads = <String, int>{};
       var lengthStreak = 0;
+      var retriedEmptyResponse = false;
+      var toolErrorSummary = false;
       var maxStepsEntered = false;
       while (true) {
         if (cancelled) return;
@@ -222,7 +226,17 @@ class SessionRunner {
           );
           return;
         }
-        final transcript = _transcript(session, activeTools);
+        final transcript = _transcript(session, activeTools, turnStart);
+        if (toolErrorSummary) {
+          transcript.add(
+            LlmMessage(
+              role: 'user',
+              text: 'Three tool calls in a row failed. Using the results above, '
+                  'briefly explain what succeeded, what remains incomplete, '
+                  'and how to continue. Reply in the original user’s language.',
+            ),
+          );
+        }
         if (stepLimitReached) {
           // Ported from runner/llm.ts: the boundary prompt rides as an
           // assistant message with tools disabled.
@@ -233,7 +247,7 @@ class SessionRunner {
           model: resolved.model,
           messages: transcript,
           tools: activeTools.map((tool) => tool.definition()).toList(),
-          toolChoice: maxStepsEntered || mode == AgentMode.chat
+          toolChoice: maxStepsEntered || toolErrorSummary || mode == AgentMode.chat
               ? 'none'
               : 'auto',
         );
@@ -383,7 +397,33 @@ class SessionRunner {
         assistant.finish = finish;
         await store.persist(session);
 
+        if (toolErrorSummary) {
+          if (calls.isNotEmpty || (textPart?.text.trim().isEmpty ?? true)) {
+            assistant.diagnostic = true;
+            _appendError(
+              session,
+              'Three tool calls in a row failed. See the tool results and '
+              'send a follow-up to continue in this chat.',
+            );
+          }
+          await store.persist(session);
+          return;
+        }
+
         if (calls.isEmpty) {
+          if (textPart?.text.trim().isEmpty ?? true) {
+            assistant.diagnostic = true;
+            if (finish != 'length' && !retriedEmptyResponse) {
+              retriedEmptyResponse = true;
+              _appendSyntheticUser(
+                session,
+                'Continue the latest request from the existing progress. '
+                'Take one small step or give a brief answer.',
+              );
+              await store.persist(session);
+              continue;
+            }
+          }
           final readFile = session.messages
               .skip(turnStart)
               .expand((message) => message.parts.whereType<ToolPart>())
@@ -425,7 +465,8 @@ class SessionRunner {
           if ((textPart?.text.trim().isEmpty ?? true) && finish != 'length') {
             _appendError(
               session,
-              'The model returned an empty response. Try another model or start a new session.',
+              'The model returned an empty response after a retry. '
+              'Send a shorter follow-up to continue in this chat.',
             );
             await store.persist(session);
             return;
@@ -531,12 +572,12 @@ class SessionRunner {
           if (part.state.status == 'error') toolErrors++;
           await store.persist(session);
           if (toolErrors >= 3) {
-            _appendError(
-              session,
-              'Stopped after three consecutive tool errors; inspect the tool results before retrying.',
+            _settleUnsettledTools(
+              session, 'Skipped after three consecutive tool errors.',
             );
+            toolErrorSummary = true;
             await store.persist(session);
-            return;
+            break;
           }
         }
         if (maxStepsEntered) {
@@ -557,15 +598,22 @@ class SessionRunner {
   /// Conversation → provider messages, ported from to-llm-message.ts
   /// (attachments and provider metadata are out of scope for this port;
   /// reasoning history is not sent back to the provider).
-  List<LlmMessage> _transcript(AgentSession session, List<Tool> activeTools) {
+  List<LlmMessage> _transcript(
+    AgentSession session,
+    List<Tool> activeTools,
+    int turnStart,
+  ) {
     final messages = <LlmMessage>[
       LlmMessage(role: 'system', text: _systemPrompt(activeTools, root)),
     ];
-    for (final message in session.messages) {
+    for (var index = 0; index < session.messages.length; index++) {
+      final message = session.messages[index];
       // Diagnostics never re-enter the prompt; neither do legacy error
       // notes saved before the diagnostic flag existed (an assistant
       // message that failed and carries only "⚠" text).
-      if (message.diagnostic) continue;
+      if (message.diagnostic || (message.synthetic && index < turnStart)) {
+        continue;
+      }
       if (message.role == 'assistant' && message.finish == 'error') {
         final texts = message.parts.whereType<TextPart>().toList();
         final errorOnly =
@@ -594,6 +642,7 @@ class SessionRunner {
                 part.state.status == 'error',
           )
           .toList();
+      if (text.isEmpty && terminal.isEmpty) continue;
       messages.add(
         LlmMessage(
           role: 'assistant',

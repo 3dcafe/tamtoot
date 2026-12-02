@@ -7,7 +7,7 @@ import '../core/opencode/llm.dart';
 
 /// Model settings for the built-in agent engine: pick the Ollama server,
 /// the model discovered on it, and whether reasoning (`think`) is enabled.
-/// Saved to `.tamtoot/opencode.json` in the project; applies immediately.
+/// Saved to the user's global Ollama profile, with project overrides.
 class ModelProfilesSettings extends StatefulWidget {
   const ModelProfilesSettings({super.key, required this.session});
 
@@ -19,9 +19,13 @@ class ModelProfilesSettings extends StatefulWidget {
 
 class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   final _url = TextEditingController();
+  final _timeout = TextEditingController();
+  final _temperature = TextEditingController();
   List<String> _models = const [];
   String? _selectedModel;
   var _think = false;
+  var _contextTokens = ProviderConfig.defaultContextTokens;
+  var _outputTokens = ProviderConfig.defaultOutputTokens;
   String? _error;
   String? _notice;
   var _loading = true;
@@ -46,6 +50,8 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   @override
   void dispose() {
     _url.dispose();
+    _timeout.dispose();
+    _temperature.dispose();
     super.dispose();
   }
 
@@ -60,9 +66,15 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
         throw const OpencodeException('Open a project folder first.');
       }
       final config = await engine.readConfig();
+      if (!mounted) return;
       final ollama = config.providers['ollama'];
       _url.text = ollama?.baseURL ?? 'http://127.0.0.1:11434';
       _think = ollama?.think ?? false;
+      _contextTokens = ollama?.contextTokens ?? ProviderConfig.defaultContextTokens;
+      _outputTokens = ollama?.outputTokens ?? ProviderConfig.defaultOutputTokens;
+      _timeout.text =
+          '${ollama?.timeoutSeconds ?? ProviderConfig.defaultTimeoutSeconds}';
+      _temperature.text = ollama?.temperature?.toString() ?? '';
       final selected = config.selectedModel;
       if (selected != null && selected.startsWith('ollama/')) {
         _selectedModel = selected.substring('ollama/'.length);
@@ -104,21 +116,45 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   Future<void> _save() async {
     final engine = _engine;
     if (engine == null) return;
+    final timeout = int.tryParse(_timeout.text.trim());
+    if (timeout == null || timeout < 1 || timeout > 3600) {
+      setState(() => _notice = 'Enter a timeout from 1 to 3600 seconds.');
+      return;
+    }
+    final temperatureText = _temperature.text.trim().replaceAll(',', '.');
+    final temperature = double.tryParse(temperatureText);
+    if (temperatureText.isNotEmpty &&
+        (temperature == null ||
+            !temperature.isFinite ||
+            temperature < 0 ||
+            temperature > 2)) {
+      setState(() => _notice = 'Enter a temperature from 0 to 2 or leave it blank.');
+      return;
+    }
     final config = await engine.readConfig();
     config.providers['ollama'] = ProviderConfig(
       id: 'ollama',
       type: 'ollama',
       baseURL: _url.text.trim(),
       think: _think,
+      contextTokens: _contextTokens,
+      outputTokens: _outputTokens,
+      timeoutSeconds: timeout,
+      temperature: temperature,
     );
     final model = _selectedModel;
     config.selectedModel = model == null ? null : 'ollama/$model';
-    await engine.saveConfig(config, global: true);
+    try {
+      await engine.saveConfig(config, global: true);
+    } catch (error) {
+      if (mounted) setState(() => _notice = 'Could not save settings. $error');
+      return;
+    }
     if (!mounted) return;
     setState(
       () => _notice = model == null
           ? 'Saved globally. No model selected — pick one above.'
-          : 'Saved globally. The agent now uses ollama/$model in every project.',
+          : 'Saved globally for ollama/$model.',
     );
   }
 
@@ -187,10 +223,47 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
           contentPadding: EdgeInsets.zero,
           title: const Text('Reasoning (think)'),
           subtitle: const Text(
-            'Off is the validated default for Qwen3 coding sessions.',
+            'Turn off reasoning on models that support this switch.',
           ),
           value: _think,
           onChanged: (value) => setState(() => _think = value),
+        ),
+        DropdownButtonFormField<int>(
+          initialValue: _contextTokens,
+          decoration: const InputDecoration(labelText: 'Context window'),
+          items: [
+            for (final tokens in ProviderConfig.contextChoices)
+              DropdownMenuItem(value: tokens, child: Text('${tokens ~/ 1024}K')),
+          ],
+          onChanged: (value) => setState(() => _contextTokens = value!),
+        ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<int>(
+          initialValue: _outputTokens,
+          decoration: const InputDecoration(labelText: 'Maximum output tokens'),
+          items: [
+            for (final tokens in ProviderConfig.outputChoices)
+              DropdownMenuItem(value: tokens, child: Text('$tokens')),
+          ],
+          onChanged: (value) => setState(() => _outputTokens = value!),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _timeout,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'Response timeout (seconds)',
+            helperText: 'Time to first response or between stream chunks.',
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _temperature,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(
+            labelText: 'Temperature',
+            hintText: 'Model default',
+          ),
         ),
         const SizedBox(height: 8),
         Row(

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 
 /// Canonical LLM request/response model and streaming protocols, ported from
@@ -112,12 +113,22 @@ class LlmFinish extends LlmEvent {
 
 /// How a provider is reached. Parsed from `.tamtoot/opencode.json`.
 class ProviderConfig {
+  static const contextChoices = [8192, 16384, 32768, 65536, 131072];
+  static const outputChoices = [4096, 8192, 16384, 32768];
+  static const defaultContextTokens = 16384;
+  static const defaultOutputTokens = 4096;
+  static const defaultTimeoutSeconds = 600;
+
   ProviderConfig({
     required this.id,
     required this.type,
     required this.baseURL,
     this.apiKey,
     this.think,
+    this.contextTokens = defaultContextTokens,
+    this.outputTokens = defaultOutputTokens,
+    this.timeoutSeconds = defaultTimeoutSeconds,
+    this.temperature,
     this.models = const [],
     this.name,
   });
@@ -133,6 +144,10 @@ class ProviderConfig {
   /// validated default for Qwen3 coding sessions), `true` enables it,
   /// `null` leaves the provider default.
   final bool? think;
+  final int contextTokens;
+  final int outputTokens;
+  final int timeoutSeconds;
+  final double? temperature;
 
   /// Statically configured models (openai-compatible). Ollama models are
   /// discovered live through `/api/tags`.
@@ -150,6 +165,20 @@ class ProviderConfig {
         baseURL: '${json['baseURL'] ?? json['baseUrl'] ?? _defaultBase(id)}',
         apiKey: json['apiKey'] as String?,
         think: json['think'] is bool ? json['think'] as bool : false,
+        contextTokens: contextChoices.contains(json['num_ctx'])
+            ? (json['num_ctx'] as num).toInt()
+            : defaultContextTokens,
+        outputTokens: outputChoices.contains(json['num_predict'])
+            ? (json['num_predict'] as num).toInt()
+            : defaultOutputTokens,
+        timeoutSeconds: switch (json['timeoutSeconds']) {
+          final int seconds when seconds >= 1 && seconds <= 3600 => seconds,
+          _ => defaultTimeoutSeconds,
+        },
+        temperature: switch (json['temperature']) {
+          final num value when value >= 0 && value <= 2 => value.toDouble(),
+          _ => null,
+        },
         models: [
           if (json['models'] is List)
             for (final m in json['models'] as List) '$m',
@@ -248,6 +277,7 @@ class LlmClient {
     Uri url,
     Map<String, dynamic> body, {
     String? apiKey,
+    Duration timeout = const Duration(minutes: 5),
   }) async {
     final request = await _http.postUrl(url);
     request.headers.contentType = ContentType.json;
@@ -258,16 +288,12 @@ class LlmClient {
     // with Latin-1 by default and throws "Contains invalid characters" on
     // any Cyrillic or CJK text (root cause of the transport failure).
     request.add(utf8.encode(jsonEncode(body)));
-    final response = await request.close().timeout(
-      const Duration(minutes: 5),
-      onTimeout: () => throw const LlmException(
-        'Provider request timed out.',
-        retryable: true,
-        isTimeout: true,
-      ),
-    );
+    final response = await request.close().timeout(timeout, onTimeout: () {
+      request.abort();
+      throw TimeoutException('No response headers received', timeout);
+    });
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      final bodyText = await utf8.decoder.bind(response).join();
+      final bodyText = await utf8.decoder.bind(response.timeout(timeout)).join();
       throw _httpError(response.statusCode, bodyText, response.headers);
     }
     return response;
@@ -336,16 +362,32 @@ class LlmClient {
     LlmRequest request,
     StreamController<LlmEvent> sink,
   ) async {
-    final base = Uri.parse(request.provider.baseURL);
-    final response = await _post(base.resolve('/api/chat'), {
-      'model': request.model,
-      'messages': _ollamaMessages(request),
-      if (request.tools.isNotEmpty && request.toolChoice != 'none')
-        'tools': [for (final tool in request.tools) tool.toJson()],
-      'stream': true,
-      'options': {'num_ctx': 16384, 'num_predict': 4096},
-      if (request.provider.think != null) 'think': request.provider.think,
-    });
+    final provider = request.provider;
+    final base = Uri.parse(provider.baseURL);
+    final timeout = Duration(seconds: provider.timeoutSeconds);
+    final options = {
+      'num_ctx': provider.contextTokens,
+      'num_predict': provider.outputTokens,
+      if (provider.temperature != null) 'temperature': provider.temperature,
+    };
+    developer.log(
+      'Ollama request model=${request.model} options=$options '
+      'think=${provider.think} timeoutSeconds=${provider.timeoutSeconds}',
+      name: 'tamtoot.opencode',
+    );
+    final response = await _post(
+      base.resolve('/api/chat'),
+      {
+        'model': request.model,
+        'messages': _ollamaMessages(request),
+        if (request.tools.isNotEmpty && request.toolChoice != 'none')
+          'tools': [for (final tool in request.tools) tool.toJson()],
+        'stream': true,
+        'options': options,
+        if (provider.think != null) 'think': provider.think,
+      },
+      timeout: timeout,
+    );
 
     var sawToolCall = false;
     var callCounter = 0;
@@ -353,7 +395,7 @@ class LlmClient {
     int? inputTokens;
     int? outputTokens;
 
-    await for (final line in _lines(response)) {
+    await for (final line in _lines(response.timeout(timeout))) {
       if (line.trim().isEmpty) continue;
       final Map<String, dynamic> data;
       try {
@@ -391,24 +433,33 @@ class LlmClient {
         }
       }
       if (data['done'] == true) {
-        finishReason = data['done_reason'] as String?;
+        finishReason = data['done_reason'] as String? ?? 'stop';
         inputTokens = (data['prompt_eval_count'] as num?)?.toInt();
         outputTokens = (data['eval_count'] as num?)?.toInt();
       }
       if (data['error'] is String) {
         throw LlmException('Ollama error: ${data['error']}');
       }
+      if (data['done'] == true) break;
+    }
+
+    developer.log(
+      'Ollama completed reason=$finishReason '
+      'promptTokens=$inputTokens outputTokens=$outputTokens',
+      name: 'tamtoot.opencode',
+    );
+    if (finishReason == null) {
+      throw const LlmException(
+        'Ollama closed the stream before the final response.',
+        retryable: true,
+      );
     }
 
     sink.add(
       LlmFinish(
         sawToolCall
             ? 'tool-calls'
-            : (finishReason == 'length'
-                  ? 'length'
-                  : finishReason == null
-                  ? 'unknown'
-                  : 'stop'),
+            : (finishReason == 'length' ? 'length' : 'stop'),
         inputTokens: inputTokens,
         outputTokens: outputTokens,
       ),
@@ -580,6 +631,6 @@ class LlmClient {
     return Map<String, dynamic>.from(value);
   }
 
-  Stream<String> _lines(HttpClientResponse response) =>
+  Stream<String> _lines(Stream<List<int>> response) =>
       utf8.decoder.bind(response).transform(const LineSplitter());
 }
