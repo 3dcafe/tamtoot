@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamtoot/core/opencode/engine.dart';
+import 'package:tamtoot/core/opencode/config.dart';
 import 'package:tamtoot/core/opencode/llm.dart';
 import 'package:tamtoot/core/opencode/message.dart';
 import 'package:tamtoot/core/opencode/tools.dart';
@@ -71,6 +72,56 @@ ProviderConfig _provider(int port) => ProviderConfig(
 );
 
 void main() {
+  test(
+    'LiteLLM model discovery and chat preserve /v1 and send bearer auth',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final requests = <(String, String?, String)>[];
+      server.listen((request) async {
+        requests.add((
+          request.uri.path,
+          request.headers.value(HttpHeaders.authorizationHeader),
+          request.method,
+        ));
+        if (request.method == 'GET') {
+          request.response.write('{"data":[{"id":"test/model"}]}');
+        } else {
+          await request.drain<void>();
+          request.response.write(
+            'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            'data: [DONE]\n\n',
+          );
+        }
+        await request.response.close();
+      });
+      final provider = ProviderConfig(
+        id: 'litellm',
+        type: 'openai-compatible',
+        baseURL: 'http://127.0.0.1:${server.port}/v1',
+        apiKey: 'test-key',
+      );
+
+      expect(await OpencodeConfig.discoverCompatibleModels(provider), [
+        'test/model',
+      ]);
+      final events = await LlmClient()
+          .stream(
+            LlmRequest(
+              provider: provider,
+              model: 'test/model',
+              messages: [LlmMessage(role: 'user', text: 'test')],
+            ),
+          )
+          .toList();
+      expect(events.whereType<LlmTextDelta>().single.text, 'ok');
+      expect(requests, [
+        ('/v1/models', 'Bearer test-key', 'GET'),
+        ('/v1/chat/completions', 'Bearer test-key', 'POST'),
+      ]);
+    },
+  );
+
   group('LlmClient transport', () {
     test(
       'sends Ollama profile options and preserves a length finish',

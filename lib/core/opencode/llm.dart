@@ -154,6 +154,12 @@ class ProviderConfig {
   final List<String> models;
   final String? name;
 
+  Uri compatibleEndpoint(String endpoint) {
+    final base = Uri.parse(baseURL);
+    final path = base.path.endsWith('/') ? base.path : '${base.path}/';
+    return base.replace(path: '$path$endpoint');
+  }
+
   String get displayName => name ?? (type == 'ollama' ? 'Ollama' : id);
 
   factory ProviderConfig.fromJson(String id, Map<String, dynamic> json) =>
@@ -504,8 +510,8 @@ class LlmClient {
     LlmRequest request,
     StreamController<LlmEvent> sink,
   ) async {
-    final base = Uri.parse(request.provider.baseURL);
-    final response = await _post(base.resolve('chat/completions'), {
+    final endpoint = request.provider.compatibleEndpoint('chat/completions');
+    final response = await _post(endpoint, {
       'model': request.model,
       'messages': _openAiMessages(request),
       if (request.tools.isNotEmpty && request.toolChoice != 'none')

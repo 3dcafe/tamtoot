@@ -5,9 +5,7 @@ import '../core/opencode/config.dart';
 import '../core/opencode/engine.dart';
 import '../core/opencode/llm.dart';
 
-/// Model settings for the built-in agent engine: pick the Ollama server,
-/// the model discovered on it, and whether reasoning (`think`) is enabled.
-/// Saved to the user's global Ollama profile, with project overrides.
+/// Global model settings for the built-in agent engine.
 class ModelProfilesSettings extends StatefulWidget {
   const ModelProfilesSettings({super.key, required this.session});
 
@@ -19,6 +17,11 @@ class ModelProfilesSettings extends StatefulWidget {
 
 class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   final _url = TextEditingController();
+  final _compatibleUrl = TextEditingController();
+  final _apiKey = TextEditingController();
+  final _compatibleModel = TextEditingController();
+  var _providerId = 'ollama';
+  List<String> _compatibleModels = const [];
   final _timeout = TextEditingController();
   final _temperature = TextEditingController();
   List<String> _models = const [];
@@ -50,6 +53,9 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   @override
   void dispose() {
     _url.dispose();
+    _compatibleUrl.dispose();
+    _apiKey.dispose();
+    _compatibleModel.dispose();
     _timeout.dispose();
     _temperature.dispose();
     super.dispose();
@@ -65,13 +71,15 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       if (engine == null) {
         throw const OpencodeException('Open a project folder first.');
       }
-      final config = await engine.readConfig();
+      final config = await OpencodeConfig.loadGlobal();
       if (!mounted) return;
       final ollama = config.providers['ollama'];
       _url.text = ollama?.baseURL ?? 'http://127.0.0.1:11434';
       _think = ollama?.think ?? false;
-      _contextTokens = ollama?.contextTokens ?? ProviderConfig.defaultContextTokens;
-      _outputTokens = ollama?.outputTokens ?? ProviderConfig.defaultOutputTokens;
+      _contextTokens =
+          ollama?.contextTokens ?? ProviderConfig.defaultContextTokens;
+      _outputTokens =
+          ollama?.outputTokens ?? ProviderConfig.defaultOutputTokens;
       _timeout.text =
           '${ollama?.timeoutSeconds ?? ProviderConfig.defaultTimeoutSeconds}';
       _temperature.text = ollama?.temperature?.toString() ?? '';
@@ -79,7 +87,16 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       if (selected != null && selected.startsWith('ollama/')) {
         _selectedModel = selected.substring('ollama/'.length);
       }
-      await _refreshModels(silent: true);
+      final compatible = config.providers['litellm'];
+      _compatibleUrl.text = compatible?.baseURL ?? '';
+      _apiKey.text = compatible?.apiKey ?? '';
+      _compatibleModel.text = compatible?.models.firstOrNull ?? '';
+      if (selected != null && selected.startsWith('litellm/')) {
+        _providerId = 'litellm';
+        _compatibleModel.text = selected.substring('litellm/'.length);
+      } else {
+        await _refreshModels(silent: true);
+      }
     } on OpencodeException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (e) {
@@ -94,11 +111,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   Future<void> _refreshModels({bool silent = false}) async {
     if (!silent) setState(() => _refreshing = true);
     final discovered = await OpencodeConfig.discoverOllamaModels(
-      ProviderConfig(
-        id: 'ollama',
-        type: 'ollama',
-        baseURL: _url.text.trim(),
-      ),
+      ProviderConfig(id: 'ollama', type: 'ollama', baseURL: _url.text.trim()),
     );
     if (!mounted) return;
     setState(() {
@@ -113,9 +126,79 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
     });
   }
 
+  ProviderConfig? _compatibleProvider() {
+    final url = _compatibleUrl.text.trim();
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        (uri.scheme != 'https' && uri.scheme != 'http') ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      setState(
+        () => _notice = 'Enter a valid Base URL, including /v1 if required.',
+      );
+      return null;
+    }
+    final key = _apiKey.text.trim();
+    if (key.isEmpty || RegExp(r'\s').hasMatch(key)) {
+      setState(() => _notice = 'Enter an API key without spaces.');
+      return null;
+    }
+    final model = _compatibleModel.text.trim();
+    return ProviderConfig(
+      id: 'litellm',
+      type: 'openai-compatible',
+      baseURL: url,
+      apiKey: key,
+      models: [if (model.isNotEmpty) model],
+    );
+  }
+
+  Future<void> _refreshCompatibleModels() async {
+    final provider = _compatibleProvider();
+    if (provider == null) return;
+    setState(() => _refreshing = true);
+    final models = await OpencodeConfig.discoverCompatibleModels(provider);
+    if (!mounted) return;
+    setState(() {
+      _refreshing = false;
+      if (_compatibleUrl.text.trim() != provider.baseURL ||
+          _apiKey.text.trim() != provider.apiKey) {
+        return;
+      }
+      _compatibleModels = models;
+      if (_compatibleModel.text.trim().isEmpty && models.isNotEmpty) {
+        _compatibleModel.text = models.first;
+      }
+      _notice = models.isEmpty
+          ? 'Could not list models. Check the URL and key or enter a model ID manually.'
+          : null;
+    });
+  }
+
   Future<void> _save() async {
     final engine = _engine;
     if (engine == null) return;
+    if (_providerId == 'litellm') {
+      final provider = _compatibleProvider();
+      if (provider == null) return;
+      final model = provider.models.firstOrNull;
+      if (model == null) {
+        setState(() => _notice = 'Fetch models or enter a model ID.');
+        return;
+      }
+      final config = await OpencodeConfig.loadGlobal();
+      config.providers[provider.id] = provider;
+      config.selectedModel = '${provider.id}/$model';
+      try {
+        await engine.saveConfig(config, global: true);
+        if (mounted) setState(() => _notice = 'Saved globally for LiteLLM.');
+      } catch (_) {
+        if (mounted) setState(() => _notice = 'Could not save settings.');
+      }
+      return;
+    }
     final timeout = int.tryParse(_timeout.text.trim());
     if (timeout == null || timeout < 1 || timeout > 3600) {
       setState(() => _notice = 'Enter a timeout from 1 to 3600 seconds.');
@@ -128,10 +211,12 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
             !temperature.isFinite ||
             temperature < 0 ||
             temperature > 2)) {
-      setState(() => _notice = 'Enter a temperature from 0 to 2 or leave it blank.');
+      setState(
+        () => _notice = 'Enter a temperature from 0 to 2 or leave it blank.',
+      );
       return;
     }
-    final config = await engine.readConfig();
+    final config = await OpencodeConfig.loadGlobal();
     config.providers['ollama'] = ProviderConfig(
       id: 'ollama',
       type: 'ollama',
@@ -183,89 +268,152 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       shrinkWrap: true,
       padding: const EdgeInsets.all(12),
       children: [
-        TextField(
-          controller: _url,
-          decoration: InputDecoration(
-            labelText: 'Ollama server URL',
-            hintText: 'http://192.168.0.84:11434',
-            isDense: true,
-            border: const OutlineInputBorder(),
-            suffixIcon: IconButton(
-              tooltip: 'Fetch models from this server',
-              onPressed: _refreshing ? null : _refreshModels,
-              icon: _refreshing
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.refresh, size: 18),
+        DropdownButtonFormField<String>(
+          initialValue: _providerId,
+          decoration: const InputDecoration(labelText: 'Agent provider'),
+          items: const [
+            DropdownMenuItem(value: 'ollama', child: Text('Ollama')),
+            DropdownMenuItem(
+              value: 'litellm',
+              child: Text('LiteLLM / OpenAI-compatible'),
             ),
-          ),
-          onSubmitted: (_) => _refreshModels(),
+          ],
+          onChanged: _refreshing
+              ? null
+              : (value) => setState(() {
+                  _providerId = value!;
+                  _notice = null;
+                }),
         ),
         const SizedBox(height: 12),
-        DropdownButtonFormField<String>(
-          initialValue: _models.contains(_selectedModel) ? _selectedModel : null,
-          decoration: const InputDecoration(
-            labelText: 'Model',
-            isDense: true,
-            border: OutlineInputBorder(),
+        if (_providerId == 'litellm') ...[
+          TextField(
+            controller: _compatibleUrl,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              labelText: 'Base URL',
+              hintText: 'https://gateway.example/v1',
+            ),
           ),
-          items: [
-            for (final model in _models)
-              DropdownMenuItem(value: model, child: Text(model)),
-          ],
-          onChanged: (value) => setState(() => _selectedModel = value),
-        ),
-        SwitchListTile(
-          dense: true,
-          contentPadding: EdgeInsets.zero,
-          title: const Text('Reasoning (think)'),
-          subtitle: const Text(
-            'Turn off reasoning on models that support this switch.',
+          const SizedBox(height: 8),
+          TextField(
+            controller: _apiKey,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: const InputDecoration(labelText: 'API key'),
           ),
-          value: _think,
-          onChanged: (value) => setState(() => _think = value),
-        ),
-        DropdownButtonFormField<int>(
-          initialValue: _contextTokens,
-          decoration: const InputDecoration(labelText: 'Context window'),
-          items: [
-            for (final tokens in ProviderConfig.contextChoices)
-              DropdownMenuItem(value: tokens, child: Text('${tokens ~/ 1024}K')),
-          ],
-          onChanged: (value) => setState(() => _contextTokens = value!),
-        ),
-        const SizedBox(height: 8),
-        DropdownButtonFormField<int>(
-          initialValue: _outputTokens,
-          decoration: const InputDecoration(labelText: 'Maximum output tokens'),
-          items: [
-            for (final tokens in ProviderConfig.outputChoices)
-              DropdownMenuItem(value: tokens, child: Text('$tokens')),
-          ],
-          onChanged: (value) => setState(() => _outputTokens = value!),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          controller: _timeout,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Response timeout (seconds)',
-            helperText: 'Time to first response or between stream chunks.',
+          const SizedBox(height: 8),
+          TextField(
+            controller: _compatibleModel,
+            decoration: const InputDecoration(labelText: 'Model ID'),
           ),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          controller: _temperature,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(
-            labelText: 'Temperature',
-            hintText: 'Model default',
+          if (_compatibleModels.isNotEmpty)
+            DropdownButton<String>(
+              hint: const Text('Choose a discovered model'),
+              isExpanded: true,
+              items: [
+                for (final model in _compatibleModels)
+                  DropdownMenuItem(value: model, child: Text(model)),
+              ],
+              onChanged: (value) => _compatibleModel.text = value!,
+            ),
+          TextButton(
+            onPressed: _refreshing ? null : _refreshCompatibleModels,
+            child: Text(_refreshing ? 'Fetching models…' : 'Fetch models'),
           ),
-        ),
-        const SizedBox(height: 8),
+        ] else ...[
+          TextField(
+            controller: _url,
+            decoration: InputDecoration(
+              labelText: 'Ollama server URL',
+              hintText: 'http://192.168.0.84:11434',
+              isDense: true,
+              border: const OutlineInputBorder(),
+              suffixIcon: IconButton(
+                tooltip: 'Fetch models from this server',
+                onPressed: _refreshing ? null : _refreshModels,
+                icon: _refreshing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh, size: 18),
+              ),
+            ),
+            onSubmitted: (_) => _refreshModels(),
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<String>(
+            initialValue: _models.contains(_selectedModel)
+                ? _selectedModel
+                : null,
+            decoration: const InputDecoration(
+              labelText: 'Model',
+              isDense: true,
+              border: OutlineInputBorder(),
+            ),
+            items: [
+              for (final model in _models)
+                DropdownMenuItem(value: model, child: Text(model)),
+            ],
+            onChanged: (value) => setState(() => _selectedModel = value),
+          ),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Reasoning (think)'),
+            subtitle: const Text(
+              'Turn off reasoning on models that support this switch.',
+            ),
+            value: _think,
+            onChanged: (value) => setState(() => _think = value),
+          ),
+          DropdownButtonFormField<int>(
+            initialValue: _contextTokens,
+            decoration: const InputDecoration(labelText: 'Context window'),
+            items: [
+              for (final tokens in ProviderConfig.contextChoices)
+                DropdownMenuItem(
+                  value: tokens,
+                  child: Text('${tokens ~/ 1024}K'),
+                ),
+            ],
+            onChanged: (value) => setState(() => _contextTokens = value!),
+          ),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<int>(
+            initialValue: _outputTokens,
+            decoration: const InputDecoration(
+              labelText: 'Maximum output tokens',
+            ),
+            items: [
+              for (final tokens in ProviderConfig.outputChoices)
+                DropdownMenuItem(value: tokens, child: Text('$tokens')),
+            ],
+            onChanged: (value) => setState(() => _outputTokens = value!),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _timeout,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'Response timeout (seconds)',
+              helperText: 'Time to first response or between stream chunks.',
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _temperature,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(
+              labelText: 'Temperature',
+              hintText: 'Model default',
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
         Row(
           children: [
             FilledButton.icon(
@@ -276,7 +424,10 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
             const SizedBox(width: 12),
             if (_notice != null)
               Expanded(
-                child: Text(_notice!, style: Theme.of(context).textTheme.bodySmall),
+                child: Text(
+                  _notice!,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
               ),
           ],
         ),
@@ -284,8 +435,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
         Text(
           'Saved to your global settings (~/.tamtoot/opencode.json) and '
           'applies to every project. A .tamtoot/opencode.json inside a '
-          'project overrides it; OpenAI-compatible providers with API keys '
-          'are edited there too.',
+          'project overrides it. API keys are stored in the global settings file.',
           style: Theme.of(context).textTheme.bodySmall,
         ),
       ],

@@ -39,13 +39,15 @@ class OpencodeConfig {
     ),
   };
 
-  static File _file(String root) =>
-      File('$root${Platform.pathSeparator}.tamtoot${Platform.pathSeparator}opencode.json');
+  static File _file(String root) => File(
+    '$root${Platform.pathSeparator}.tamtoot${Platform.pathSeparator}opencode.json',
+  );
 
   /// User-global config, the port of opencode's global
   /// `~/.config/opencode/opencode.json`. The project file overrides it.
   static File _globalFile() {
-    final home = Platform.environment['HOME'] ??
+    final home =
+        Platform.environment['HOME'] ??
         Platform.environment['USERPROFILE'] ??
         '.';
     return File(
@@ -80,6 +82,46 @@ class OpencodeConfig {
       return _parse(data);
     } catch (_) {
       return null;
+    }
+  }
+
+  static Future<OpencodeConfig> loadGlobal() async =>
+      await _loadFile(_globalFile()) ?? OpencodeConfig();
+
+  static Future<List<String>> discoverCompatibleModels(
+    ProviderConfig provider,
+  ) async {
+    const timeout = Duration(seconds: 5);
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final request = await client
+          .getUrl(provider.compatibleEndpoint('models'))
+          .timeout(timeout);
+      request.followRedirects = false;
+      final key = provider.apiKey;
+      if (key != null && key.isNotEmpty) {
+        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $key');
+      }
+      final response = await request.close().timeout(timeout);
+      if (response.statusCode != 200) return const [];
+      final body = await utf8.decoder
+          .bind(response.timeout(timeout))
+          .join()
+          .timeout(timeout);
+      final data = jsonDecode(body);
+      final models = data is Map ? data['data'] : null;
+      if (models is! List) return const [];
+      return {
+        for (final model in models)
+          if (model is Map &&
+              model['id'] is String &&
+              (model['id'] as String).isNotEmpty)
+            model['id'] as String,
+      }.toList();
+    } catch (_) {
+      return const [];
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -157,7 +199,9 @@ class OpencodeConfig {
 
   /// Live model discovery for Ollama (`GET /api/tags`), ported from
   /// opencode's provider model listing.
-  static Future<List<String>> discoverOllamaModels(ProviderConfig? provider) async {
+  static Future<List<String>> discoverOllamaModels(
+    ProviderConfig? provider,
+  ) async {
     if (provider == null) return const [];
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
     try {
@@ -165,7 +209,9 @@ class OpencodeConfig {
       final request = await client
           .getUrl(base.resolve('/api/tags'))
           .timeout(const Duration(seconds: 3));
-      final response = await request.close().timeout(const Duration(seconds: 3));
+      final response = await request.close().timeout(
+        const Duration(seconds: 3),
+      );
       if (response.statusCode != 200) return const [];
       final data = jsonDecode(await utf8.decoder.bind(response).join());
       final models = data is Map ? data['models'] : null;

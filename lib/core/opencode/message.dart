@@ -92,6 +92,7 @@ class ChatMessage {
   final String role; // 'user' | 'assistant'
   final List<Part> parts;
   int createdMs;
+  int? durationMs;
 
   /// Finish reason recorded when an assistant message settles
   /// (`stop`, `length`, `tool-calls`, `error`, `aborted`).
@@ -111,7 +112,10 @@ class ChatMessage {
     'info': {
       'id': id,
       'role': role,
-      'time': {'created': createdMs},
+      'time': {
+        'created': createdMs,
+        if (durationMs != null) 'duration': durationMs,
+      },
       if (finish != null) 'finish': finish,
       if (synthetic) 'synthetic': true,
       if (diagnostic) 'diagnostic': true,
@@ -135,6 +139,9 @@ class ChatMessage {
     );
     if (time is Map && time['created'] is num) {
       message.createdMs = (time['created'] as num).toInt();
+    }
+    if (time is Map && time['duration'] is num) {
+      message.durationMs = (time['duration'] as num).toInt();
     }
     message.finish = info['finish'] as String?;
     message.synthetic = info['synthetic'] == true;

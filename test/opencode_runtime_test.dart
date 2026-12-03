@@ -186,6 +186,12 @@ void main() {
       ),
       'Измени цвет card.dart на синий',
     );
+    final reloaded = (await SessionStore(root.path).get(session.id))!;
+    final total = reloaded.messages.first.durationMs!;
+    expect(
+      reloaded.messages.skip(1).map((message) => message.durationMs),
+      everyElement(inInclusiveRange(0, total)),
+    );
     expect(await file.readAsString(), contains('Colors.blue'));
     expect(await file.readAsString(), contains('onTap: openCard'));
     expect(

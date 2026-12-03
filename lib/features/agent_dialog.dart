@@ -51,9 +51,20 @@ class AgentPanel extends StatefulWidget {
 }
 
 class _ChatEntry {
-  _ChatEntry({required this.role, required this.blocks});
+  _ChatEntry({
+    required this.role,
+    required this.blocks,
+    this.createdMs,
+    this.durationMs,
+    this.replyIntervalMs,
+    this.diagnostic = false,
+  });
   final String role;
   final List<_Block> blocks;
+  final int? createdMs;
+  final int? durationMs;
+  final int? replyIntervalMs;
+  final bool diagnostic;
 }
 
 /// One renderable block inside a chat entry: agent prose (`text`, rendered
@@ -194,11 +205,18 @@ class _AgentPanelState extends State<AgentPanel> {
       if (!mounted || id != _sessionId || api != _api) return;
       // Assistant messages are created when a step starts, before the first
       // token lands; skip them while they are still empty.
-      final entries = [
-        for (final message in raw)
-          if (message['info'] is! Map || message['info']['synthetic'] != true)
-            _toEntry(message),
-      ]..removeWhere((entry) => entry.blocks.isEmpty && entry.role != 'user');
+      final entries = <_ChatEntry>[];
+      int? previousReplyMs;
+      for (final message in raw) {
+        final info = message['info'];
+        if (info is Map && info['synthetic'] == true) continue;
+        final entry = _toEntry(message, previousReplyMs);
+        if (entry.blocks.isEmpty && entry.role != 'user') continue;
+        entries.add(entry);
+        if (entry.role == 'assistant' && !entry.diagnostic) {
+          previousReplyMs = entry.createdMs;
+        }
+      }
       setState(() {
         _entries = entries;
         final state = status[id];
@@ -210,7 +228,7 @@ class _AgentPanelState extends State<AgentPanel> {
     }
   }
 
-  _ChatEntry _toEntry(Map<String, dynamic> message) {
+  _ChatEntry _toEntry(Map<String, dynamic> message, int? previousReplyMs) {
     final info = message['info'];
     final role = info is Map ? '${info['role'] ?? 'assistant'}' : 'assistant';
     final blocks = <_Block>[];
@@ -261,7 +279,26 @@ class _AgentPanelState extends State<AgentPanel> {
         }
       }
     }
-    return _ChatEntry(role: role, blocks: blocks);
+    final time = info is Map ? info['time'] : null;
+    final created = time is Map ? time['created'] : null;
+    final duration = time is Map ? time['duration'] : null;
+    final diagnostic = info is Map && info['diagnostic'] == true;
+    final createdMs = created is num ? created.toInt() : null;
+    return _ChatEntry(
+      role: role,
+      blocks: blocks,
+      createdMs: createdMs,
+      durationMs: duration is num ? duration.toInt() : null,
+      diagnostic: diagnostic,
+      replyIntervalMs:
+          role == 'assistant' &&
+              !diagnostic &&
+              createdMs != null &&
+              previousReplyMs != null &&
+              createdMs >= previousReplyMs
+          ? createdMs - previousReplyMs
+          : null,
+    );
   }
 
   /// One-line summary of a tool call's input: the meaningful argument
@@ -298,6 +335,7 @@ class _AgentPanelState extends State<AgentPanel> {
         ..._entries,
         _ChatEntry(
           role: 'user',
+          createdMs: DateTime.now().millisecondsSinceEpoch,
           blocks: [
             (
               kind: 'text',
@@ -341,7 +379,7 @@ class _AgentPanelState extends State<AgentPanel> {
     final raw = await api.messages(id);
     final buffer = StringBuffer();
     for (final message in raw) {
-      final entry = _toEntry(message);
+      final entry = _toEntry(message, null);
       if (entry.blocks.isEmpty) continue;
       buffer.writeln('[${entry.role}]');
       for (final block in entry.blocks) {
@@ -522,7 +560,21 @@ class _AgentPanelState extends State<AgentPanel> {
                   itemBuilder: (_, index) => _EntryView(entry: _entries[index]),
                 ),
         ),
-        if (_busy) const LinearProgressIndicator(minHeight: 2),
+        if (_busy) ...[
+          if (_entries
+                  .where((entry) => entry.role == 'user')
+                  .lastOrNull
+                  ?.createdMs
+              case final int startedMs)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: Text(
+                'Elapsed: ${_formatAgentDuration(DateTime.now().millisecondsSinceEpoch - startedMs)}',
+                style: theme.textTheme.labelSmall,
+              ),
+            ),
+          const LinearProgressIndicator(minHeight: 2),
+        ],
         const Divider(height: 1),
         Padding(
           padding: const EdgeInsets.all(8),
@@ -535,7 +587,8 @@ class _AgentPanelState extends State<AgentPanel> {
                   onKeyEvent: (_, event) {
                     final keyboard = HardwareKeyboard.instance;
                     if ((event.logicalKey != LogicalKeyboardKey.enter &&
-                            event.logicalKey != LogicalKeyboardKey.numpadEnter) ||
+                            event.logicalKey !=
+                                LogicalKeyboardKey.numpadEnter) ||
                         keyboard.isShiftPressed ||
                         keyboard.isControlPressed ||
                         keyboard.isAltPressed ||
@@ -580,6 +633,15 @@ class _AgentPanelState extends State<AgentPanel> {
   }
 }
 
+String _formatAgentDuration(int milliseconds) {
+  final seconds = Duration(milliseconds: milliseconds).inSeconds;
+  if (seconds <= 0) return '<1 s';
+  if (seconds < 60) return '$seconds s';
+  final minutes = seconds ~/ 60;
+  if (minutes < 60) return '$minutes min ${seconds % 60} s';
+  return '${minutes ~/ 60} h ${minutes % 60} min';
+}
+
 class _EntryView extends StatelessWidget {
   const _EntryView({required this.entry});
   final _ChatEntry entry;
@@ -603,6 +665,19 @@ class _EntryView extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (entry.durationMs != null || entry.replyIntervalMs != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  [
+                    if (entry.durationMs case final int duration)
+                      '${isUser ? 'Total' : 'Model response'}: ${_formatAgentDuration(duration)}',
+                    if (entry.replyIntervalMs case final int interval)
+                      'Between response starts: ${_formatAgentDuration(interval)}',
+                  ].join(' · '),
+                  style: theme.textTheme.labelSmall,
+                ),
+              ),
             for (final block in entry.blocks)
               switch (block.kind) {
                 'tool' => _ToolBlock(block: block),

@@ -190,6 +190,8 @@ class SessionRunner {
   Future<void> _drain(AgentSession session, AgentMode mode, String task) async {
     final activeTools = mode == AgentMode.agent ? tools : <Tool>[];
     final turnStart = session.messages.length;
+    final userMessage = session.messages.last;
+    final turnTimer = Stopwatch()..start();
     var groundingRetried = false;
     final repositoryTask = RegExp(
       r"проект|репозитор|файл|код|project|repository|codebase|readme",
@@ -255,6 +257,7 @@ class SessionRunner {
         );
 
         final assistant = ChatMessage(id: _newId(), role: 'assistant');
+        final responseTimer = Stopwatch()..start();
         // Live streaming: the message joins the session immediately and its
         // parts grow as provider events arrive, so the panel's poll renders
         // text and tool calls while the model is still working.
@@ -364,6 +367,7 @@ class SessionRunner {
           if (cancelled) break;
         }
 
+        assistant.durationMs = responseTimer.elapsedMilliseconds;
         if (cancelled) {
           assistant.finish = 'aborted';
           _settleUnsettledTools(session, 'Tool execution interrupted');
@@ -648,8 +652,13 @@ class SessionRunner {
       _appendError(session, briefError(error));
       await store.persist(session);
     } finally {
-      _busy.remove(session.id);
-      _aborts.remove(session.id);
+      userMessage.durationMs = turnTimer.elapsedMilliseconds;
+      try {
+        await store.persist(session);
+      } finally {
+        _busy.remove(session.id);
+        _aborts.remove(session.id);
+      }
     }
   }
 
