@@ -273,8 +273,7 @@ void main() {
   test(
     'Ollama retries invisible truncation and shortens the final retry',
     () async {
-      const task =
-          'Доработай WordPress-плагин. URL загрузки меняется в админке.';
+      const task = 'Что такое URL?';
       final earlierRequest = ChatMessage(
         id: 'earlier-user',
         role: 'user',
@@ -650,6 +649,55 @@ void main() {
       expect(
         session.messages.last.parts.whereType<TextPart>().single.text,
         'Продолжил.',
+      );
+    },
+  );
+
+  test(
+    'an implementation request retries a completion claim without tools',
+    () async {
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        switch (client.requests.length) {
+          case 1:
+            return [LlmTextDelta('Модуль готов.'), LlmFinish('stop')];
+          case 2:
+            expect(
+              request.messages.last.text,
+              contains('native project tool call'),
+            );
+            return [
+              LlmToolCallEvent(
+                LlmToolCall(
+                  id: 'create-age-module',
+                  name: 'write',
+                  arguments: {
+                    'path': 'AgeCalculator.cs',
+                    'content': 'class AgeCalculator {}',
+                  },
+                ),
+              ),
+              LlmFinish('tool-calls'),
+            ];
+          default:
+            return [LlmTextDelta('Добавил модуль.'), LlmFinish('stop')];
+        }
+      });
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          client: client,
+        ),
+        'Добавь модуль расчёта возраста.',
+      );
+
+      expect(client.requests, hasLength(3));
+      expect(await File('${root.path}/AgeCalculator.cs').exists(), isTrue);
+      expect(
+        session.messages.where((message) => message.diagnostic),
+        hasLength(1),
       );
     },
   );

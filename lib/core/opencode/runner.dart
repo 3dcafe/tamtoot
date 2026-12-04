@@ -61,49 +61,26 @@ const _continueAfterOutputLimit =
     'Resume with the next unfinished step. If tools are available, make one '
     'small tool call for that step. Keep any final reply concise.</system-reminder>';
 
-/// System prompt ported from runner/prompt/system.txt; the tool guidance
-/// block is rendered by [_systemPrompt] like opencode's
-/// SessionSystemPrompt.make.
 String _systemPrompt(List<Tool> tools, String root) {
   if (tools.isEmpty) {
-    return 'You are Tamtoot in Chat mode. No repository tools are available in this mode. '
-        'Respond in the user’s language. Do not claim to have read or edited project files.';
+    return 'You are Tamtoot in Chat mode. Answer in the user’s language. '
+        'Repository tools are unavailable. Do not claim to have used them.';
   }
-  final names = [for (final tool in tools) tool.name];
-  final guidance = <String>[
-    if (names.contains('glob'))
-      '- glob finds file paths by pattern.',
-    if (names.contains('grep'))
-      '- grep finds text and symbols in project files.',
-    if (names.contains('read'))
-      '- read opens known paths and gives the exact text to use for edits.',
-    if (names.contains('edit'))
-      '- edit changes a specific section. Use exact old text with enough context to match once.',
-    if (names.contains('write'))
-      '- write creates a file or replaces its entire contents.',
-    if (names.contains('shell'))
-      '- shell runs project checks or commands that need the system shell. Host: $shellEnvironment',
-    if (names.contains('update_plan'))
-      '- update_plan tracks multi-step work. Update it when a step changes status.',
-  ].join('\n');
-  return 'You are Tamtoot, a coding agent. Complete the latest user request using the available tools.\n'
-      'Follow <system-reminder> instructions from the harness.\n'
-      '\n'
-      '# Tools\n'
-      '$guidance\n'
-      '\n'
-      '# Workflow\n'
-      '1. If a request needs project work, start with the tool that gives you the next missing fact. '
-      'Open a known target directly. Search for an unknown path or symbol. Read README.md first for a project overview. '
-      'Batch independent calls where possible.\n'
-      '2. Use the actual tool results to decide the next action. Reuse an existing result until the relevant state changes. '
-      'For a narrow change, work directly. For a multi-step task, track the work and verification in a plan when available.\n'
-      '3. Make the smallest change that satisfies the request. Preserve unrelated work and follow existing project conventions. '
-      'If a tool fails, use its error to correct the next call.\n'
-      '4. Check the changed lines or run the relevant project check. Continue while an in-scope step can advance the task. '
-      'Report what changed and what was verified in the user’s language. Claim only work supported by tool results.\n'
-      '\n'
-      'The project root is: $root. Relative tool paths resolve against it.';
+  final shell = tools.any((tool) => tool.name == 'shell')
+      ? 'Host shell: $shellEnvironment\n'
+      : '';
+  return '''
+You are Tamtoot, a coding agent. Use project-relative paths in tool calls. Shell commands already start in the project root ($root).
+Act on the latest user request. Follow harness <system-reminder> instructions.
+$shell
+When the task requires inspecting or changing the project, issue a real tool call in your first response. Do not end the response with a plan, a promise, or a command for the user to run. For a question that needs no project access, answer directly.
+
+Read a named file first. If you need to locate a file or symbol, use glob or grep. Use edit for a targeted change, write for a new file, and shell for project checks. Use only registered tools. For a small fix, go straight from inspection to edit and verification. Use update_plan only when separate steps need tracking.
+
+After each result, take the next action that makes progress. Reuse unchanged results. If a check fails, inspect the implicated code and fix the cause before repeating the check. Stay within scope and preserve unrelated changes.
+
+Before finishing, verify the requested outcome. If blocked, say what prevented completion. Report what you changed and checked in the user’s language.
+'''.trim();
 }
 
 /// Exponential retry policy, ported from model-retry.ts: 2 s base, 10 s cap
@@ -194,7 +171,8 @@ class SessionRunner {
     final turnTimer = Stopwatch()..start();
     var groundingRetried = false;
     final repositoryTask = RegExp(
-      r"проект|репозитор|файл|код|project|repository|codebase|readme",
+      r"проект|репозитор|файл|код|программ|модул|доработай|исправь|"
+      r"project|repository|codebase|readme|\b[\w-]+\.(?:cs|php|dart|js|ts|py|rs|go|java|cpp)\b",
       caseSensitive: false,
     ).hasMatch(task);
     _busy.add(session.id);
@@ -487,10 +465,11 @@ class SessionRunner {
             groundingRetried = true;
             _appendSyntheticUser(
               session,
-              'Use the native project tools to continue the latest request. '
+              'Your next response must contain a native project tool call for the latest request. '
               'Read the named file directly, or use glob or grep to find it first. '
               'For a project overview, start with README.md. '
-              'Complete the requested work and verify the result.',
+              'If implementation is requested, edit or create the required files '
+              'with tools and verify them before claiming completion.',
             );
             await store.persist(session);
             continue;

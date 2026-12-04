@@ -713,6 +713,9 @@ Tool _shell() => Tool(
       Platform.isWindows ? ['/c', command] : ['-c', command],
       workingDirectory: workdir,
     );
+    // Tool calls are non-interactive. Give commands EOF unless they
+    // provide their own input through a pipe or redirection.
+    unawaited(process.stdin.close());
     final stdout = StringBuffer();
     final stderr = StringBuffer();
     final decoder = Platform.isWindows
