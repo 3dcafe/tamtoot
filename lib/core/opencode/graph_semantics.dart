@@ -78,7 +78,7 @@ class _DartSemantics {
     try {
       final disk = cache ??= _SemanticCache(index.cache,'dart');
       final libs = _Libraries(index.units,index.package,index.packageAliases);
-      final signature = _fingerprint(['analyzer-14.5.0',config,canonicalRoot,
+      final signature = _fingerprint(['analyzer-13.0.0',config,canonicalRoot,
         sdk,File('$sdk/version').readAsStringSync(),_duplicateNames(libs,(p)=>p.endsWith('.dart')),
         for (final k in (index.packageAliases.keys.toList()..sort())) [k,index.packageAliases[k]],
       ]);

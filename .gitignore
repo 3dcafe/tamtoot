@@ -57,3 +57,13 @@ app.*.map.json
 /android/app/release
 .tamtoot/opencode.json
 /.vs
+
+# Tamtoot local data
+**/.tamtoot/cache/
+**/.tamtoot/agents/
+**/.tamtoot/worktrees/
+**/.tamtoot/hooks/
+**/.tamtoot/project.json
+**/.tamtoot/environment.local.json
+**/.tamtoot/mcp.json
+/.tamtoot/opencode/sessions/

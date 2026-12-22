@@ -41,6 +41,8 @@ Angular определяется по `angular.json`. **Pin preview** закре
 
 ## История обновлений
 
+[Tamtoot 0.1.10 — что нового](../releases/0.1.10.ru.md) · [English release notes](../releases/0.1.10.en.md)
+
 [Tamtoot 0.1.7 — что нового (дополняется)](../releases/0.1.7.ru.md) · [English release notes](../releases/0.1.7.en.md)
 
 [TamToot 0.1.6 — патч-ноты на русском](../releases/0.1.6.ru.md) · [English release notes](../releases/0.1.6.en.md)
