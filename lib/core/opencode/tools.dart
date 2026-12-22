@@ -1,9 +1,33 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 
+import 'package:crypto/crypto.dart' show sha256;
+import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
+import 'package:analyzer/dart/analysis/results.dart' show ResolvedUnitResult;
+import 'package:analyzer/dart/ast/ast.dart' as ast;
+import 'package:analyzer/dart/ast/visitor.dart' show RecursiveAstVisitor;
+import 'package:analyzer/dart/element/element.dart' as el;
+import 'package:analyzer/dart/element/type.dart' as types;
+
 import 'llm.dart';
+
+part 'code_graph.dart';
+part 'graph_parser.dart';
+part 'graph_cache.dart';
+part 'graph_delta.dart';
+part 'graph_compaction.dart';
+part 'graph_metrics.dart';
+part 'graph_semantic_cache.dart';
+part 'graph_imports.dart';
+part 'graph_linker.dart';
+part 'graph_packages.dart';
+part 'graph_modules.dart';
+part 'graph_semantics.dart';
+part 'graph_lsp.dart';
+part 'lsp_client.dart';
 
 /// Built-in coding tools, ported from opencode's tool plugins
 /// (packages/core/src/tool/plugin/{read,edit,write,shell,glob,grep}.ts).
@@ -105,7 +129,7 @@ typedef _Match = ({int start, int end});
 typedef _ReplaceFn = String Function(_Match);
 
 List<Tool> defaultTools() => [
-  _read(), _write(), _edit(), _shell(), _glob(), _grep(), _updatePlan(),
+  _read(), _write(), _edit(), _shell(), _glob(), _grep(), codeGraphTool(), _updatePlan(),
 ];
 
 Tool _updatePlan() => Tool(

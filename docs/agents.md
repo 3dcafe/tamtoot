@@ -313,54 +313,10 @@ Only project hooks and the five names above are implemented. Global hooks and a
 
 ## MCP servers
 
-Open **Tools → Settings → MCP servers** to edit and test `.tamtoot/mcp.json`.
-The file follows the common `mcpServers` shape and currently has no Tamtoot
-`schemaVersion` field.
-
-STDIO example:
-
-```json
-{
-  "mcpServers": {
-    "local-tools": {
-      "type": "stdio",
-      "command": "/absolute/path/to/server",
-      "args": ["--workspace", "."],
-      "timeoutSeconds": 30,
-      "disabled": false
-    }
-  }
-}
-```
-
-Streamable HTTP example:
-
-```json
-{
-  "mcpServers": {
-    "remote-tools": {
-      "type": "streamableHttp",
-      "url": "https://example.com/mcp",
-      "headers": {
-        "Authorization": "Bearer replace-me"
-      },
-      "timeoutSeconds": 30,
-      "disabled": false
-    }
-  }
-}
-```
-
-Tamtoot performs MCP initialization, lists tools, accepts JSON or SSE responses,
-retains the returned session ID, and exposes discovered tools to the agent.
-Server names may contain letters, numbers, `_` and `-`. Timeouts range from 1 to
-600 seconds. HTTP is accepted only for localhost; remote servers require HTTPS.
-STDIO transport is available on platforms with process support.
-
-Header values are stored as plain text in `.tamtoot/mcp.json`. Use short-lived
-credentials where possible and do not commit this file with secrets. Tamtoot's
-built-in Git commit UI excludes `.tamtoot`, but another Git client can still add
-it unless the repository ignores it.
+The current engine reads trusted user configuration from ~/.tamtoot/mcp.json.
+Open **Tools → Settings → MCP servers** to probe connections. Agent can call
+enabled tools without individual confirmation. See the [configuration guide](code-graph.md)
+and [manual test plan](mcp-test-plan.md).
 
 ## Agent Kanban and worktrees
 

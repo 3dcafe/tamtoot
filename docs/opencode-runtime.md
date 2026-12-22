@@ -27,7 +27,7 @@ individual responses to 4,096 tokens.
 
 ## Agent and Chat
 
-**Agent** exposes native `read`, `glob`, `grep`, `edit`, `write`, and `shell`
+**Agent** exposes native `read`, `glob`, `grep`, [`code_graph`](code-graph.md), `edit`, `write`, and `shell`
 functions. Relative paths resolve against the selected project's root. It sends
 the tool definitions on each normal step, executes returned native calls, then
 sends the assistant calls and named `role: tool` results back to the provider.

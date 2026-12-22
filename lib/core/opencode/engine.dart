@@ -1,6 +1,8 @@
 import 'config.dart';
+import 'mcp.dart';
 import 'runner.dart';
 import 'session.dart';
+import 'tools.dart' show closeCodeGraph;
 
 export 'runner.dart' show AgentMode;
 
@@ -32,7 +34,10 @@ class OpencodeEngine {
 
   /// Drop the cached engine (the panel's "restart" action): configuration
   /// and sessions reload from disk on next use.
-  static void restart(String projectRoot) => _instances.remove(projectRoot);
+  static void restart(String projectRoot) {
+    _instances.remove(projectRoot);
+    closeCodeGraph(projectRoot);
+  }
 
   Future<OpencodeConfig> readConfig() async =>
       _config ??= await OpencodeConfig.load(projectRoot);
@@ -54,6 +59,7 @@ class OpencodeEngine {
     final existing = _runner;
     if (existing != null) return existing;
     final runner = SessionRunner(
+      enableMcp: true,
       root: projectRoot,
       config: await readConfig(),
       store: _store,
@@ -146,7 +152,13 @@ class OpencodeEngine {
     };
   }
 
-  /// MCP servers are not ported yet; report an empty status rather than
-  /// failing the panel.
-  Future<Map<String, dynamic>> mcpStatus() async => const {};
+  Future<Map<String, dynamic>> mcpStatus() async {
+    final probe = McpConnections(projectRoot);
+    try {
+      await probe.connect();
+      return probe.status;
+    } finally {
+      probe.close();
+    }
+  }
 }

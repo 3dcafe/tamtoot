@@ -3,8 +3,7 @@ import 'package:flutter/material.dart';
 import '../app/ide_session.dart';
 import '../core/opencode/engine.dart';
 
-/// MCP server status. MCP is not yet ported to the built-in engine, so the
-/// dialog reports an empty status instead of querying an external server.
+/// Probe configured servers without retaining a session.
 class McpDialog extends StatefulWidget {
   const McpDialog({super.key, required this.session});
 
@@ -49,6 +48,17 @@ class _McpDialogState extends State<McpDialog> {
 
   @override
   Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('MCP servers'),
+      content: SizedBox(width: 480, height: 320, child: _body()),
+      actions: [
+        TextButton(onPressed: _loading ? null : _load, child: const Text('Refresh')),
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
+      ],
+    );
+  }
+
+  Widget _body() {
     if (_loading) {
       return const Padding(
         padding: EdgeInsets.all(24),
@@ -65,7 +75,7 @@ class _McpDialogState extends State<McpDialog> {
       return const Padding(
         padding: EdgeInsets.all(16),
         child: Text(
-          'MCP servers are not yet supported by the built-in agent engine.',
+          'No servers configured. Add trusted servers to ~/.tamtoot/mcp.json.',
         ),
       );
     }
@@ -86,8 +96,7 @@ class _McpDialogState extends State<McpDialog> {
         const Padding(
           padding: EdgeInsets.all(12),
           child: Text(
-            'MCP servers are managed by the opencode server configuration '
-            '(opencode.json).',
+            'Probe results for ~/.tamtoot/mcp.json. Agent reconnects on each turn.',
           ),
         ),
       ],
@@ -101,6 +110,8 @@ class _McpDialogState extends State<McpDialog> {
     if (value is Map) {
       final status = '${value['status'] ?? 'unknown'}';
       final error = value['error'];
+      final tools = value['tools'];
+      if (tools is List) return '$status · ${tools.length} tools\n${tools.join(', ')}';
       return error == null ? status : '$status: $error';
     }
     return '$value';

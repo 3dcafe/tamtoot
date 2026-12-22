@@ -160,7 +160,7 @@ TAMTOOT_API_KEY=... dart run bin/ide_agent.dart \
 
 Исполняемые хуки располагаются в `.tamtoot/hooks/` и называются `TaskStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` или `TaskCancel`. Они получают JSON через stdin и могут вернуть `cancel`, `errorMessage` и `contextModification`. Тайм-аут — 10 секунд.
 
-MCP-серверы настраиваются через **Tools → Settings → MCP servers** в `.tamtoot/mcp.json`. Поддерживаются STDIO на системах с запуском процессов и Streamable HTTP/SSE. Удалённый HTTP требует HTTPS, localhost может использовать HTTP. Заголовки сохраняются обычным текстом, поэтому постоянные секреты в этот файл записывать не следует.
+MCP-серверы задаются в пользовательском файле `~/.tamtoot/mcp.json`. В **Tools → Settings → MCP servers** можно проверить подключение. См. [настройку графа и MCP](../code-graph.md) и [план проверки](../mcp-test-plan.md). Поддерживаются STDIO на системах с запуском процессов и Streamable HTTP/SSE. Удалённый HTTP требует HTTPS, localhost может использовать HTTP. Заголовки сохраняются обычным текстом, поэтому постоянные секреты в этот файл записывать не следует.
 
 ## Kanban и worktree
 

@@ -550,7 +550,7 @@ void main() {
           case 1:
             expect(
               request.tools.map((tool) => tool.name),
-              contains('update_plan'),
+              containsAll(['update_plan', 'code_graph']),
             );
             return [
               LlmToolCallEvent(

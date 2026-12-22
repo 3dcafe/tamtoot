@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'config.dart';
 import 'llm.dart';
 import 'message.dart';
+import 'mcp.dart';
 import 'session.dart';
 import 'tools.dart';
 
@@ -26,7 +27,7 @@ import 'tools.dart';
 ///
 /// Deliberately not ported (reported to the user instead of silently
 /// degraded): context-window compaction, permissions/approvals, snapshots,
-/// subagents, MCP tools.
+/// subagents.
 
 const _maxSteps = 40;
 
@@ -66,13 +67,16 @@ String _systemPrompt(List<Tool> tools, String root) {
     return 'You are Tamtoot in Chat mode. Answer in the user’s language. '
         'Repository tools are unavailable. Do not claim to have used them.';
   }
+  final graph = tools.any((tool) => tool.name == 'code_graph')
+      ? 'Use code_graph for cross-file impact. Verify candidates against current files and run relevant tests after changes.\n'
+      : '';
   final shell = tools.any((tool) => tool.name == 'shell')
       ? 'Host shell: $shellEnvironment\n'
       : '';
   return '''
 You are Tamtoot, a coding agent. Use project-relative paths in tool calls. Shell commands already start in the project root ($root).
 Act on the latest user request. Follow harness <system-reminder> instructions.
-$shell
+$shell$graph
 When the task requires inspecting or changing the project, issue a real tool call in your first response. Do not end the response with a plan, a promise, or a command for the user to run. For a question that needs no project access, answer directly.
 
 Read a named file first. If you need to locate a file or symbol, use glob or grep. Use edit for a targeted change, write for a new file, and shell for project checks. Use only registered tools. For a small fix, go straight from inspection to edit and verification. Use update_plan only when separate steps need tracking.
@@ -115,6 +119,7 @@ class SessionRunner {
     required this.root,
     required this.config,
     required this.store,
+    this.enableMcp = false,
     List<Tool>? tools,
     LlmClient? client,
   }) : tools = tools ?? defaultTools(),
@@ -123,6 +128,7 @@ class SessionRunner {
   final String root;
   final OpencodeConfig config;
   final SessionStore store;
+  final bool enableMcp;
   final List<Tool> tools;
   final LlmClient _client;
 
@@ -165,7 +171,8 @@ class SessionRunner {
   }
 
   Future<void> _drain(AgentSession session, AgentMode mode, String task) async {
-    final activeTools = mode == AgentMode.agent ? tools : <Tool>[];
+    final activeTools = mode == AgentMode.agent ? [...tools] : <Tool>[];
+    final mcp = enableMcp && mode == AgentMode.agent ? McpConnections(root) : null;
     final turnStart = session.messages.length;
     final userMessage = session.messages.last;
     final turnTimer = Stopwatch()..start();
@@ -180,9 +187,14 @@ class SessionRunner {
     void Function()? cancelActiveStream;
     _aborts[session.id] = () {
       cancelled = true;
+      mcp?.close();
       cancelActiveStream?.call();
     };
     try {
+      if (mcp != null) {
+        await mcp.connect();
+        activeTools.addAll(mcp.tools);
+      }
       var step = 0;
       var actions = 0;
       var toolErrors = 0;
@@ -631,6 +643,7 @@ class SessionRunner {
       _appendError(session, briefError(error));
       await store.persist(session);
     } finally {
+      mcp?.close();
       userMessage.durationMs = turnTimer.elapsedMilliseconds;
       try {
         await store.persist(session);
