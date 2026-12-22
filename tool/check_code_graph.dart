@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import '../lib/core/opencode/tools.dart';
@@ -12,13 +13,22 @@ Future<void> main() async {
       ToolContext(root: root, sessionId: 'test', callId: 'graph');
   final ctx = context(dir.path);
   final tool = defaultTools().singleWhere((t) => t.name == 'code_graph');
+  Future<ToolResult> readyResult(Map<String,dynamic> input,ToolContext target) async {
+    final timer = Stopwatch()..start();
+    while (true) {
+      final result = await tool.execute(input,target);
+      if (!result.content.startsWith('Restoring ')) return result;
+      check(timer.elapsed < const Duration(minutes:3),result.content);
+      await Future<void>.delayed(const Duration(milliseconds:100));
+    }
+  }
   const local = {'symbol': 'solve'};
   try {
     final source = File('${dir.path}/main.dart');
     await source.writeAsString('void solve() {}\nvoid solver() {}');
     await File('${dir.path}/main_test.dart').writeAsString('void main() => solve();');
     await File('${dir.path}/.secret.dart').writeAsString('solve();');
-    final first = (await tool.execute(local, ctx)).content;
+    final first = (await readyResult(local, ctx)).content;
     check(first.contains('main.dart') && first.contains('main_test.dart'), first);
     check(!first.contains('solver') && !first.contains('secret'), first);
     await source.writeAsString('void solver() {}');
@@ -31,7 +41,7 @@ Future<void> main() async {
       'void solve() {}\nvoid middle() => solve();\nvoid top() { middle(); }',
     );
     Future<String> inspect(String op, String symbol) async =>
-        (await tool.execute({'operation': op, 'symbol': symbol}, ctx)).content;
+        (await readyResult({'operation': op, 'symbol': symbol}, ctx)).content;
     final impact = await inspect('impact', 'solve');
     check(impact.contains('1: middle -> solve') &&
         impact.contains('2: top -> middle'), impact);
@@ -71,14 +81,29 @@ void run() { final editor = Editor(); editor.commit(); }
     final chain = await inspect('impact', 'Disk.save');
     check(chain.contains('2: run -> Editor.commit'), chain);
     Future<String> indexInfo(String operation) async =>
-        (await tool.execute({'operation': operation}, ctx)).content;
-    final before = await indexInfo('status');
+        (await readyResult({'operation': operation}, ctx)).content;
+    Future<String> settledStatus() async {
+      final timer = Stopwatch()..start();
+      while (true) {
+        final metrics = jsonDecode(await indexInfo('metrics')) as Map;
+        check(metrics['reindex'] != 'failed',metrics.toString());
+        final stores = metrics.values.whereType<Map>();
+        if (metrics['restore'] == 'idle' && metrics['reindex'] != 'running' &&
+            stores.every((s) => s['writePending'] != true &&
+                s['background'] == 'idle' && s['cleanupJobs'] == 0)) {
+          return indexInfo('status');
+        }
+        check(timer.elapsed < const Duration(minutes: 3),metrics.toString());
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }
+    final before = await settledStatus();
     check(await indexInfo('status') == before, 'Unexpected index rebuild');
     await service.writeAsString((await service.readAsString())
         .replaceFirst('disk.save()', 'Cloud().save()'));
     final changed = await inspect('callers', 'Disk.save');
     check(!changed.contains('Editor.commit'), changed);
-    final info = await indexInfo('status');
+    final info = await settledStatus();
     check(info.contains('parsed 1,'), info);
     if (info.contains('Cache: saved')) {
       final delta = RegExp(
@@ -97,7 +122,10 @@ void run() { final editor = Editor(); editor.commit(); }
     await moved.delete();
     final deleted = await inspect('query', 'Cloud.save');
     check(deleted.contains('No matches'), deleted);
-    final full = await indexInfo('reindex');
+    final queued = await indexInfo('reindex');
+    check(queued.contains('Reindex queued'),queued);
+    final full = await settledStatus();
+    check(full.contains('Reindex: complete'),full);
     check(full.contains('parsed 2,'), full);
     if (full.contains('Dart Analyzer:')) {
       await source.writeAsString('''
@@ -120,7 +148,7 @@ void inspectInvoice(Object input, dynamic opaque) {
           facts.contains('unresolved'), facts);
       final targets = await inspect('callees', 'inspectInvoice');
       check(targets.contains('Invoice.total') && !targets.contains('Unrelated.total'), targets);
-      if (facts.contains('cache saved')) {
+      if ((await settledStatus()).contains('cache saved')) {
         closeCodeGraph(dir.path);
         final warm = await inspect('types', 'inspectInvoice');
         check(warm.contains('cache restored') && warm.contains('0 refreshed') &&
@@ -147,6 +175,7 @@ void blocked() { Store().save(); }
         !viaImport.contains('lib/b.dart::Store.save'), viaImport);
     final hidden = await inspect('callees', 'blocked');
     check(!hidden.contains('Store.save'), hidden);
+    await settledStatus();
     closeCodeGraph(dir.path);
     final restored = await indexInfo('status');
     if (!restored.contains('memory only')) {
@@ -198,7 +227,7 @@ void writeDart(dep.Store db) => db.save();
       final result = await inspect('callees', entry.key);
       check(result.contains(entry.value), result);
     }
-    final self = await tool.execute(
+    final self = await readyResult(
       {'symbol': 'defaultTools'},
       context(Directory('lib/core/opencode').absolute.path),
     );

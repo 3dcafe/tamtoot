@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data' show Uint8List;
 
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
@@ -18,6 +19,7 @@ part 'code_graph.dart';
 part 'graph_parser.dart';
 part 'graph_cache.dart';
 part 'graph_delta.dart';
+part 'graph_writer.dart';
 part 'graph_compaction.dart';
 part 'graph_metrics.dart';
 part 'graph_semantic_cache.dart';

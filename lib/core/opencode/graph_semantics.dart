@@ -101,7 +101,10 @@ class _DartSemantics {
       if (reset) {
         resolved.clear();
         if (initial && !force) {
-          resolved.addAll(disk.restore(signature,inputs,reverse,_decodeDart));
+          final restored = await disk.restore(signature,inputs,reverse,_decodeDart);
+          if (disk.reader.cancelled) return;
+          resolved.addAll(restored);
+          if (restored.isNotEmpty) index._partialLinked = false;
           disk.reused = resolved.length;
         }
       } else {

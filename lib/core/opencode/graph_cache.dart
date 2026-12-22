@@ -1,5 +1,44 @@
 part of 'tools.dart';
 
+// Keep isolate entry points outside the providers so only plain inputs
+// cross the boundary. Isolate.run transfers ownership of the decoded rows.
+Future<(_GraphCache,Map<String,_Unit>)> _readProject(String root) async {
+  try {
+    return await Isolate.run(() {
+      final cache = _GraphCache(root);
+      final units = cache.load();
+      return (cache,units);
+    });
+  } catch (_) {
+    final empty = _GraphCache(root)..state = 'invalid';
+    return (empty, <String,_Unit>{});
+  }
+}
+
+// Readers never write to disk. A superseded result can safely be dropped
+// even if the OS is still completing an outstanding file read.
+class _RestoreGate {
+  Completer<void>? _stop;
+  bool cancelled = false;
+
+  void cancel() {
+    if (cancelled) return;
+    cancelled = true;
+    _stop?.complete();
+  }
+
+  Future<T?> wait<T extends Object>(Future<T> task) async {
+    final stop = Completer<void>();
+    _stop = stop;
+    if (cancelled) stop.complete();
+    try {
+      return await Future.any<T?>([task,stop.future.then<T?>((_) => null)]);
+    } finally {
+      _stop = null;
+    }
+  }
+}
+
 /// Store the parser output, never the source text or absolute source paths.
 /// Bump when changing the parser or the serialized facts.
 class _GraphCache {
@@ -74,23 +113,25 @@ class _GraphCache {
   void save(Map<String,_Unit> units,{required bool compact}) {
     if (store == null) return;
     try {
-      store!.commit({'version':version},{'units':units},(_,value) {
-        final u = value as _Unit;
-        return {
-          'path': u.path, 'digest': u.digest, 'directives': u.directives,
-          'declarations': u.declarations,
-          'variables': u.variables,
-          'classes': u.classes.toList(), 'functions': u.functions.toList(),
-          'parents': u.parents, 'returns': u.returns, 'methods': u.methods,
-          'fields': u.fields, 'refs': u.refs,
-          'relations': [for (final r in u.relations) [r.from,r.to,r.kind,r.location]],
-          'calls': [for (final c in u.calls)
-            [c.from,c.owner,c.name,c.receiver,c.hint,c.location,c.column]],
-        };
-      },compact:compact);
+      store!.commit({'version':version},{'units':units},_encodeUnit,compact:compact);
       state = 'saved';
     } catch (_) {
       state = 'write failed';
     }
   }
+}
+
+Object _encodeUnit(String section, Object value) {
+  final u = value as _Unit;
+  return {
+    'path': u.path, 'digest': u.digest, 'directives': u.directives,
+    'declarations': u.declarations,
+    'variables': u.variables,
+    'classes': u.classes.toList(), 'functions': u.functions.toList(),
+    'parents': u.parents, 'returns': u.returns, 'methods': u.methods,
+    'fields': u.fields, 'refs': u.refs,
+    'relations': [for (final r in u.relations) [r.from,r.to,r.kind,r.location]],
+    'calls': [for (final c in u.calls)
+      [c.from,c.owner,c.name,c.receiver,c.hint,c.location,c.column]],
+  };
 }

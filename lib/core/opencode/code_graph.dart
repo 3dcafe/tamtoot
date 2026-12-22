@@ -11,7 +11,9 @@ Tool codeGraphTool() => Tool(
       'callers or callees. dependencies and dependents include type relations, '
       'impact follows incoming edges twice. types shows Dart Analyzer and LSP types '
       'and resolved calls for a symbol. status shows index coverage, '
-      'metrics shows cache timings and thresholds, reindex forces a full rebuild. '
+      'metrics shows cache timings and thresholds, reindex schedules a background rebuild. '
+      'On a restoring or partial startup response, retry when metrics.restore is idle. '
+      'During rebuild, reads use the previous generation. Poll status for completion. '
       'Verify inferred links before edits.',
   parameters: _object({
     'symbol': {'type': 'string', 'description': 'Name or Class.method, except for status/metrics/reindex'},
@@ -49,6 +51,10 @@ class _GraphWorker {
   Timer? _idle;
   Timer? _shutdown;
   bool _background = false;
+  bool _restoring = false;
+  bool _rebuilding = false;
+  SendPort? _reader;
+  final _waitingReads = <(int,String,String)>[];
   int _serial = 0;
   bool _closed = false;
 
@@ -56,11 +62,24 @@ class _GraphWorker {
     _responses.listen((message) {
       if (message is SendPort) {
         _ready.complete(message);
+      } else if (message is (String,SendPort) && message.$1 == 'reader') {
+        _reader = message.$2;
+        _routeReads(message.$2);
+      } else if (message == 'rebuilt') {
+        _rebuilding = false;
+        if (_waitingReads.isNotEmpty) unawaited(_ready.future.then(_routeReads));
+        _reader?.send(null);
+        _reader = null;
+        _scheduleIdle();
       } else if (message is (int, String)) {
         _pending.remove(message.$1)?.complete(message.$2);
       } else if (message is (String, int)) {
-        if (message.$1 == 'lsp-busy') {
-          _background = message.$2 != 0;
+        if (message.$1 == 'lsp-busy' || message.$1 == 'restore-busy') {
+          if (message.$1 == 'restore-busy') {
+            _restoring = message.$2 != 0;
+          } else {
+            _background = message.$2 != 0;
+          }
           _scheduleIdle();
         } else if (message.$1 == 'lsp-start') {
           _serverPids.add(message.$2);
@@ -87,19 +106,36 @@ class _GraphWorker {
     }
   }
 
+  void _routeReads(SendPort port) {
+    for (final request in _waitingReads) {
+      if (_pending.containsKey(request.$1)) port.send(request);
+    }
+    _waitingReads.clear();
+  }
+
   Future<String> request(String op, String symbol) async {
     _idle?.cancel();
     final id = ++_serial;
     if (id == 1) unawaited(_start());
     final port = await _ready.future;
     if (_closed) throw const ToolFailure('Index closed');
+    if (op == 'reindex') {
+      if (_rebuilding) return 'Reindex already running. Poll status for completion.';
+      _rebuilding = true;
+      port.send((0,op,symbol));
+      return 'Reindex queued. Poll status for completion and metrics for disk writes.';
+    }
     final reply = _pending[id] = Completer<String>();
-    port.send((id, op, symbol));
+    if (_rebuilding && _reader == null) {
+      _waitingReads.add((id,op,symbol));
+    } else {
+      (_reader ?? port).send((id,op,symbol));
+    }
     try {
       return await reply.future.timeout(const Duration(seconds: 90));
     } on TimeoutException {
       _pending.remove(id);
-      if (!_background) close();
+      if (!_background && !_rebuilding && !_restoring) close();
       throw const ToolFailure('Project indexing timed out');
     } finally {
       _scheduleIdle();
@@ -108,13 +144,15 @@ class _GraphWorker {
 
   void _scheduleIdle() {
     _idle?.cancel();
-    if (!_closed && !_background && _pending.isEmpty) {
+    if (!_closed && !_background && !_rebuilding && !_restoring && _pending.isEmpty) {
       _idle = Timer(const Duration(minutes: 5), close);
     }
   }
 
   void _terminate() {
     _shutdown?.cancel();
+    _reader?.send(null);
+    _waitingReads.clear();
     _responses.close();
     _isolate?.kill(priority: Isolate.immediate);
     for (final id in _serverPids) {
@@ -141,6 +179,26 @@ class _GraphWorker {
     }
     _pending.clear();
   }
+}
+
+void _serveReadView((_ProjectIndex, SendPort, SendPort) init) {
+  final (view,ready,output) = init;
+  final requests = ReceivePort();
+  requests.listen((request) {
+    if (request == null) {
+      requests.close();
+      return;
+    }
+    final (id,op,symbol) = request as (int,String,String);
+    try {
+      final text = view.report(op,symbol);
+      output.send((id,op == 'metrics' ? text :
+          'Reindex running. Snapshot generation ${view.generation}.\n$text'));
+    } catch (_) {
+      output.send((id,'Snapshot unavailable. Retry after reindex.'));
+    }
+  });
+  ready.send(requests.sendPort);
 }
 
 void _serveGraph((String, SendPort) init) {
@@ -178,8 +236,21 @@ void _serveGraph((String, SendPort) init) {
   } catch (_) {
     // Filesystems without recursive watches still reconcile before every read.
   }
-  requests.asyncMap((request) async {
-    final (id, op, symbol) = request as (int, String, String);
+  // Keep the inbox live even when the serialized update stream is awaiting
+  // a reader isolate. Mutations still run one at a time.
+  final updates = StreamController<(int,String,String)>();
+  requests.listen((message) {
+    final request = message as (int,String,String);
+    final (id,op,symbol) = request;
+    if (op == 'close' || op == 'reindex') index.interruptRestore();
+    if (id != 0 && index.restoring) {
+      output.send((id,index.restoreReport(op,symbol)));
+      return;
+    }
+    updates.add(request);
+  });
+  updates.stream.asyncMap((request) async {
+    final (id, op, symbol) = request;
     if (op == 'close') {
       debounce?.cancel();
       await index.lsp.stop();
@@ -187,17 +258,165 @@ void _serveGraph((String, SendPort) init) {
       await index.semantic.cache?.store?._stopCompaction();
       Isolate.exit();
     }
-    await refresh(force: op == 'reindex');
-    if (id != 0) output.send((id, index.report(op, symbol)));
+    if (op == 'reindex') {
+      final ready = ReceivePort();
+      try {
+        index.rebuildState = 'running';
+        final snapshot = index.readView(output);
+        await Isolate.spawn(_serveReadView,(snapshot,ready.sendPort,output),
+            onError:ready.sendPort,onExit:ready.sendPort);
+        final reader = await ready.first;
+        if (reader is! SendPort) throw StateError('Cannot start snapshot reader');
+        Isolate.current.addOnExitListener(reader);
+        output.send(('reader',reader));
+        try {
+          await refresh(force:true);
+          index.rebuildState = 'complete';
+        } finally {
+          Isolate.current.removeOnExitListener(reader);
+        }
+      } catch (_) {
+        index.rebuildState = 'failed';
+        structural = true;
+      } finally {
+        ready.close();
+        output.send('rebuilt');
+      }
+      return;
+    }
+    var replied = false;
+    // Fast warm starts still return the requested result on the first call.
+    final progress = id == 0 ? null : Timer(const Duration(milliseconds:500), () {
+      if (!index.restoring) return;
+      output.send((id,index.restoreReport(op,symbol)));
+      replied = true;
+    });
+    final startup = index.generation == 0;
+    if (startup) output.send(('restore-busy',1));
+    try {
+      await refresh();
+      if (startup && !index.interrupted && (dirty.isNotEmpty || structural)) {
+        await refresh();
+      }
+      if (id != 0 && !replied) {
+        final result = index.interrupted && op != 'metrics'
+            ? 'Restore superseded. Retry after reindex.'
+            : index.report(op,symbol);
+        output.send((id,result));
+      }
+    } finally {
+      progress?.cancel();
+      if (startup) output.send(('restore-busy',0));
+    }
   }).listen((_) {});
   output.send(requests.sendPort);
 }
 
-class _ProjectIndex {
-  _ProjectIndex(this.root, SendPort output) : cache = _GraphCache(root), lsp = _LspGraph(output) {
-    units.addAll(cache.load());
+// One reusable byte buffer per scan. No views escape the current read.
+class _SourceBuffer {
+  static const limit = 1024 * 1024;
+  var _bytes = Uint8List(0);
+  int _length = 0;
+  int get capacity => _bytes.length;
+  void release() {
+    _bytes = Uint8List(0);
+    _length = 0;
   }
-  final _GraphCache cache;
+
+  String read(File file, int size) {
+    if (size < 0 || size > limit) throw const FormatException();
+    if (_bytes.length < size) {
+      _bytes = Uint8List(math.max(4096,1 << (size - 1).bitLength));
+    }
+    final input = file.openSync();
+    try {
+      var offset = 0;
+      while (offset < size) {
+        final n = input.readIntoSync(_bytes,offset,size);
+        if (n == 0) throw const FormatException('Source truncated');
+        offset += n;
+      }
+      if (input.lengthSync() != size) throw const FormatException('Source changed');
+    } finally {
+      input.closeSync();
+    }
+    _length = size;
+    // Match the old hash of utf8.encode(file.readAsStringSync()): the
+    // UTF-8 decoder consumes exactly one leading byte order mark.
+    final bom = size >= 3 && _bytes[0] == 0xef &&
+        _bytes[1] == 0xbb && _bytes[2] == 0xbf;
+    return sha256.convert(Uint8List.sublistView(_bytes,bom ? 3 : 0,size)).toString();
+  }
+
+  String decode() => utf8.decode(Uint8List.sublistView(_bytes,0,_length));
+}
+
+class _ProjectIndex {
+  _ProjectIndex._view(this.root, SendPort output)
+      : cache = _GraphCache(root), lsp = _LspGraph(output);
+  String rebuildState = 'idle';
+  String? _snapshotStatus, _snapshotMetrics;
+
+  // Only query data crosses the isolate boundary. Never send live analyzer
+  // contexts, language servers, the file watcher or pending cache writes.
+  _ProjectIndex readView(SendPort output) {
+    final status = generation == 0
+        ? 'No completed generation yet.' : report('status','');
+    final view = _ProjectIndex._view(root,output)
+      ..generation = generation
+      ..skipped = skipped
+      ..limited = limited
+      .._snapshotStatus = status
+      .._snapshotMetrics = report('metrics','');
+    if (generation == 0) return view;
+    view.incoming.addAll(incoming);
+    view.outgoing.addAll(outgoing);
+    view.ambiguous.addAll(ambiguous);
+    for (final unit in units.values) {
+      view.units[unit.path] = _Unit.cached(unit.path,unit.digest)..refs.addAll(unit.refs);
+    }
+    for (final e in semantic.resolved.entries) {
+      view.semantic.resolved[e.key] = _SemanticFile()..details.addAll(e.value.details);
+    }
+    for (final e in lsp.results.entries) {
+      view.lsp.results[e.key] = _LspResult()..details.addAll(e.value.details);
+    }
+    return view;
+  }
+  _ProjectIndex(this.root, SendPort output) : cache = _GraphCache(root), lsp = _LspGraph(output);
+  _GraphCache cache;
+  _RestoreGate? _reader;
+  bool interrupted = false;
+  void interruptRestore() {
+    if (!restoring) return;
+    interrupted = true;
+    _reader?.cancel();
+    semantic.cache?.reader.cancel();
+    for (final session in lsp.sessions.values) {
+      session.disk.reader.cancel();
+    }
+  }
+  bool _starting = false;
+  bool _partialLinked = false;
+  int _scanned = 0;
+  int _startupBuffer = 0, _startupRereads = 0, _startupDecoded = 0;
+  int _peakPendingDigests = 0;
+  bool get restoring => _starting || semantic.cache?.state == 'restoring' ||
+      lsp.sessions.values.any((s) => s.disk.state == 'restoring');
+
+  String restoreReport(String op,String symbol) {
+    if (op == 'metrics') return report(op,symbol);
+    if (generation == 0) {
+      return 'Restoring structural index. $_scanned files scanned. '
+          'No verified generation yet. Retry after startup.';
+    }
+    if (!_partialLinked) {
+      this._link();
+      _partialLinked = true;
+    }
+    return 'Restoring semantic index. Partial results. Retry when ready.\n'
+        '${report(op,symbol)}';
+  }
   final semantic = _DartSemantics();
   final _LspGraph lsp;
   static final manifest = RegExp(r'(?:tsconfig[^/\\]*\.json|jsconfig\.json|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|packages\.lock\.json|\.csproj|\.slnx?|Directory\.Build\.(?:props|targets))$');
@@ -208,7 +427,7 @@ class _ProjectIndex {
   bool mappingChanged = false;
   int externalCount = 0;
   final String root;
-  final units = <String, _Unit>{};
+  Map<String,_Unit> units = {};
   final stamps = <String, (int, DateTime, DateTime)>{};
   final verification = Stopwatch()..start();
   final edges = <_Edge>[];
@@ -222,8 +441,31 @@ class _ProjectIndex {
   static const excluded = {'build','node_modules','target','vendor','dist','Pods'};
 
   Future<void> sync({bool force = false, Set<String>? dirty}) async {
+    _partialLinked = false;
+    interrupted = false;
+    _starting = generation == 0 && !force;
+    _reader = _starting ? _RestoreGate() : null;
+    var awaitingCache = _starting;
+    final loading = _starting ? _reader!.wait(_readProject(root)).then((result) {
+      if (result == null || interrupted) return;
+      final (loaded,previous) = result;
+      cache = loaded;
+      units = previous;
+      awaitingCache = false;
+      if (loaded.state == 'restored') {
+        loaded.store?.resumeAfterRestore(loaded.activity);
+      }
+    }) : null;
+    final pendingDigests = <String,String>{};
+    final buffer = _SourceBuffer();
+    final slice = Stopwatch()..start();
+    var entriesScanned = 0;
+    if (_starting) {
+      _scanned = _startupBuffer = _startupRereads = _startupDecoded = 0;
+      _peakPendingDigests = 0;
+    }
     final currentPackage = _projectPackage(root);
-    final verify = force || !watching || dirty == null ||
+    final verify = force || generation == 0 || !watching || dirty == null ||
         verification.elapsed >= const Duration(seconds: 30);
     if (verify) verification.reset();
     final dirs = [Directory(root)];
@@ -233,6 +475,53 @@ class _ProjectIndex {
     var bytes = 0;
     skipped = 0;
     limited = false;
+    // Drain in scan order as soon as the reader finishes. New declarations
+    // must not change order depending on cache latency.
+    Future<void> reconcile() async {
+      var checked = 0;
+      for (final e in pendingDigests.entries) {
+        if (++checked % 64 == 0 || slice.elapsedMilliseconds >= 8) {
+          await Future<void>.delayed(Duration.zero);
+          slice.reset();
+        }
+        if (interrupted) return;
+        if (units[e.key]?.digest == e.value) {
+          cache.reused++;
+          continue;
+        }
+        // The source may have been replaced while the cache was loading.
+        // Recompute both the stamp and digest from the version being parsed.
+        final file = File('$root/${e.key}');
+        try {
+          if (FileSystemEntity.typeSync(file.path,followLinks:false) !=
+              FileSystemEntityType.file) throw const FormatException();
+          final stat = file.statSync();
+          final revised = bytes - stamps[e.key]!.$1 + stat.size;
+          if (revised > 32 * 1024 * 1024) {
+            limited = true;
+            throw const FormatException();
+          }
+          _startupRereads++;
+          final digest = buffer.read(file,stat.size);
+          _startupBuffer = buffer.capacity;
+          if (units[e.key]?.digest == digest) {
+            cache.reused++;
+          } else {
+            units[e.key] = _Unit(e.key,digest,buffer.decode());
+            _startupDecoded++;
+            changed++;
+          }
+          stamps[e.key] = (stat.size,stat.modified,stat.changed);
+          bytes = revised;
+        } on Exception {
+          seen.remove(e.key);
+          bytes -= stamps.remove(e.key)!.$1;
+          skipped++;
+        }
+      }
+      pendingDigests.clear();
+    }
+
     scan:
     while (dirs.isNotEmpty) {
       final List<FileSystemEntity> entries;
@@ -244,6 +533,15 @@ class _ProjectIndex {
       }
       entries.sort((a,b) => a.path.compareTo(b.path));
       for (final entity in entries) {
+        if (_starting && (++entriesScanned % 64 == 0 || slice.elapsedMilliseconds >= 8)) {
+          await Future<void>.delayed(Duration.zero);
+          slice.reset();
+          if (!awaitingCache && pendingDigests.isNotEmpty) await reconcile();
+          if (interrupted) {
+            _starting = false;
+            return;
+          }
+        }
         final name = entity.path.split(Platform.pathSeparator).last;
         if (name.startsWith('.') || entity is Link) continue;
         if (entity is Directory) {
@@ -254,45 +552,65 @@ class _ProjectIndex {
         if (manifest.hasMatch(name)) manifests.add(entity.path);
         if (!extensions.hasMatch(name)) continue;
         final path = entity.path.substring(root.length).replaceAll('\\','/').replaceFirst(RegExp('^/'), '');
-        final String code;
         try {
           final stat = entity.statSync();
           final size = stat.size;
           if (stat.type != FileSystemEntityType.file) continue;
-          if (size > 1024 * 1024) {
+          if (size > _SourceBuffer.limit) {
             skipped++;
             continue;
           }
-          bytes += size;
-          if (bytes > 32 * 1024 * 1024 || seen.length >= 6000) {
+          if (bytes + size > 32 * 1024 * 1024 || seen.length >= 6000) {
             limited = true;
             break scan;
           }
+          bytes += size;
           final stamp = (size, stat.modified, stat.changed);
           if (!verify && !dirty!.contains(entity.path) && stamps[path] == stamp &&
               units.containsKey(path)) {
             seen.add(path);
             continue;
           }
-          code = entity.readAsStringSync();
+          final digest = buffer.read(entity,size);
+          if (_starting) {
+            _scanned++;
+            _startupBuffer = buffer.capacity;
+          }
+          if (awaitingCache) {
+            pendingDigests[path] = digest;
+            _peakPendingDigests = pendingDigests.length;
+          } else if (force || units[path]?.digest != digest) {
+            units[path] = _Unit(path,digest,buffer.decode());
+            if (_starting) _startupDecoded++;
+            changed++;
+          } else if (_starting) {
+            cache.reused++;
+          }
           stamps[path] = stamp;
-        } catch (_) {
+          seen.add(path);
+        } on Exception {
           skipped++;
-          continue;
         }
-        seen.add(path);
-        final digest = sha256.convert(utf8.encode(code)).toString();
-        if (!force && units[path]?.digest == digest) {
-          if (generation == 0) cache.reused++;
-          continue;
-        }
-        units[path] = _Unit(path, digest, code);
-        changed++;
+      }
+    }
+    if (loading != null) {
+      await loading;
+      _reader = null;
+      if (awaitingCache || interrupted) {
+        _starting = false;
+        return;
+      }
+      await reconcile();
+      if (interrupted) {
+        _starting = false;
+        return;
       }
     }
     final localCount = seen.length;
     final localChanged = changed > 0;
-    changed += this._loadPackages(currentPackage, seen, bytes, force, verify);
+    changed += this._loadPackages(currentPackage, seen, bytes, force, verify,buffer);
+    if (_starting) _startupBuffer = buffer.capacity;
+    buffer.release();
     final stale = units.keys.where((path) => !seen.contains(path)).toList();
     cache.activity.observe(localCount,edited: generation > 0 && !force &&
         (localChanged || stale.any((p) => !p.startsWith('package:'))));
@@ -309,14 +627,18 @@ class _ProjectIndex {
       parsed = changed;
       removed = stale.length;
       generation++;
-      await Future.wait([
-        semantic.refresh(this, force),
-        lsp.refresh(this,force),
-      ]);
-      this._link();
       if (force || changed > 0 || stale.isNotEmpty ||
           !const {'saved','restored'}.contains(cache.state)) {
         cache.save(units,compact:force);
+      }
+      try {
+        await Future.wait([
+          semantic.refresh(this, force),
+          lsp.refresh(this,force),
+        ]);
+        this._link();
+      } finally {
+        _starting = false;
       }
     }
   }
@@ -333,16 +655,37 @@ class _ProjectIndex {
   }
 
   String report(String op, String symbol) {
+    final snapshot = _snapshotStatus;
+    if (snapshot != null) {
+      if (op == 'metrics') return _snapshotMetrics!;
+      if (op == 'status') return snapshot;
+      if (generation == 0) return 'No completed generation yet.';
+    }
     if (op == 'metrics') {
       return jsonEncode({
-        'structural': cache.store?.metrics,
+        'reindex':rebuildState,'generation':generation,
+        'snapshot':rebuildState == 'running',
+        'restore':restoring ? (generation == 0 ? 'structural' : 'semantic') : 'idle',
+        'restoringProviders':[
+          if (semantic.cache?.state == 'restoring') 'dart',
+          for (final e in lsp.sessions.entries)
+            if (e.value.disk.state == 'restoring') e.key,
+        ],
+        'scannedAtStartup':_scanned,
+        'startupBufferBytes':_startupBuffer,
+        'startupPeakPendingDigests':_peakPendingDigests,
+        'startupRereads':_startupRereads,
+        'startupDecoded':_startupDecoded,
+        'structural': generation == 0 ? null : cache.store?.metrics,
         'dart': semantic.cache?.store?.metrics,
         for (final entry in lsp.sessions.entries)
           entry.key: entry.value.disk.store?.metrics,
       });
     }
     if (lsp.needsLink) this._link();
-    final result = StringBuffer('Local $op $symbol · generation $generation, '
+    final result = StringBuffer(snapshot != null
+        ? 'Local $op $symbol · generation $generation\n'
+        : 'Local $op $symbol · generation $generation, '
         '${units.length} files, ${edges.length} edges, $skipped skipped. '
         '${semantic.status} ${lsp.status}${limited || edges.length >= 100000 ? " Partial scan." : ""}\n');
     if (op == 'types') {
@@ -354,8 +697,8 @@ class _ProjectIndex {
       return text.length > 12000 ? '${text.substring(0,12000)}\n[truncated]' : text;
     }
     if (op == 'status' || op == 'reindex') {
-      result.writeln('Last update: parsed $parsed, removed $removed. '
-          'Cache: ${cache.state}, reused at startup: ${cache.reused}. '
+      result.writeln('Reindex: $rebuildState. Last update: parsed $parsed, removed $removed. '
+          'Cache: ${cache.store?._hasWrites == true ? cache.store!.writeState : cache.state}, reused at startup: ${cache.reused}. '
           '${cache.store?.summary ?? ""}. '
           'External Dart files: $externalCount. Missing package roots: ${missingPackages.take(20).join(", ")}. '
           'Watch: $watching. Unresolved calls: $unresolved. '

@@ -24,7 +24,20 @@ Set<String> _affectedFiles(Set<String> changed, Map<String,Set<String>> reverse)
   return dirty;
 }
 
+Future<(String,bool,_DeltaStore?,Map<String,T>)> _readSemantic<T extends Object>(
+    String path, String environment, Map<String,String> inputs,
+    Map<String,Set<String>> reverse, T Function(_RpcMap) decode) =>
+    Isolate.run(() {
+      final disk = _SemanticCache._reader(path);
+      final rows = disk._decodeSnapshot(environment,inputs,reverse,decode);
+      return (disk.state,disk.needsPrune,disk._store,rows);
+    });
+
 class _SemanticCache {
+  _SemanticCache._reader(String path) : activity = _ProjectActivity() {
+    file = File(path);
+    state = 'cold';
+  }
   _SemanticCache(_GraphCache base, String provider) : activity = base.activity {
     final path = base.file?.path;
     if (path != null) {
@@ -36,13 +49,44 @@ class _SemanticCache {
   static const version = 1;
   File? file;
   final _ProjectActivity activity;
-  late final _DeltaStore? store = file == null ? null : _DeltaStore(file!,activity);
+  _DeltaStore? _store;
+  _DeltaStore? get store => file == null || state == 'restoring'
+      ? null : (_store ??= _DeltaStore(file!,activity));
   bool needsPrune = false;
+  late final reader = _RestoreGate();
   String state = 'memory only';
   int reused = 0;
-  String get summary => 'cache $state, reused at startup: $reused, ${store?.summary ?? ''}';
+  String get summary => 'cache ${store?._hasWrites == true ? store!.writeState : state}, '
+      'reused at startup: $reused, ${store?.summary ?? ''}';
 
-  Map<String,T> restore<T extends Object>(String environment, Map<String,String> inputs,
+  Future<Map<String,T>> restore<T extends Object>(String environment,
+      Map<String,String> inputs, Map<String,Set<String>> reverse,
+      T Function(_RpcMap) decode) async {
+    final source = file;
+    if (source == null) return {};
+    state = 'restoring';
+    try {
+      final result = await reader.wait(_readSemantic<T>(
+          source.path,environment,inputs,reverse,decode));
+      if (result == null || reader.cancelled) {
+        state = 'cancelled';
+        return {};
+      }
+      final (loadedState,prune,loadedStore,rows) = result;
+      state = loadedState;
+      needsPrune = prune;
+      if (state == 'restored') {
+        _store = loadedStore;
+        _store?.resumeAfterRestore(activity);
+      }
+      return rows;
+    } catch (_) {
+      state = 'invalid';
+      return {};
+    }
+  }
+
+  Map<String,T> _decodeSnapshot<T extends Object>(String environment, Map<String,String> inputs,
       Map<String,Set<String>> reverse, T Function(_RpcMap) decode) {
     final source = file;
     if (source == null) return {};
@@ -100,11 +144,7 @@ class _SemanticCache {
         'version':version, 'parser':_GraphCache.version, 'environment':environment,
       }, {
         'inputs':inputs, 'reverse':reverse, 'files':results,
-      }, (section,value) => switch (section) {
-        'files' => encode(value as T),
-        'reverse' => (value as Set<String>).toList(),
-        _ => value,
-      }, compact:compact);
+      }, _semanticEncoder<T>(encode), compact:compact);
       state = 'saved';
       needsPrune = false;
     } catch (_) {
@@ -112,6 +152,14 @@ class _SemanticCache {
     }
   }
 }
+
+// Capture only the top-level encoder, never the provider or its result map.
+_RowEncoder _semanticEncoder<T extends Object>(_RpcMap Function(T) encode) =>
+    (section,value) => switch (section) {
+      'files' => encode(value as T),
+      'reverse' => (value as Set<String>).toList(),
+      _ => value,
+    };
 
 _RpcMap _encodeDart(_SemanticFile f) => {
   'unknown':f.unknown, 'diagnostics':f.diagnostics,

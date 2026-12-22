@@ -64,13 +64,23 @@ class _DeltaStore {
   bool _queued = false, _running = false, _closed = false;
   int _epoch = 0, _discarded = 0;
   Completer<void>? _maintenanceLock;
-  void Function()? _pendingWrite;
+  Future<void> Function(bool)? _pendingWrite;
+  Completer<void>? _activeWrite;
+  bool get _hasWrites => _activeWrite != null || _pendingWrite != null;
+  int _coalesced = 0;
+  bool _activeFull = false;
   bool _pendingFull = false, _writeFailed = false;
+  bool _retryConflict = false;
+  String get writeState => _retryConflict ? 'write conflict' :
+      _writeFailed ? 'write failed' : 'write pending';
+  Timer? _retryTimer;
+  int _retryCount = 0, _retryAttempts = 0;
+  static const _retryDelaysMs = [250, 500, 1000, 2000, 4000, 8000];
   Set<String> _live = {};
   int _cleanupJobs = 0;
   _DeltaStore(this.head,this.activity,{this.structural = false});
   final File head;
-  final _ProjectActivity activity;
+  _ProjectActivity activity;
   final bool structural;
   late final Directory directory = Directory('${head.path}.parts');
   String? _tip;
@@ -109,7 +119,14 @@ class _DeltaStore {
     return {
       ..._perf.report,
       'background':this._backgroundState,'discardedThisSession':_discarded,
-      'writePending':_pendingWrite != null,'deferredWriteFailed':_writeFailed,
+      'writeActive':_activeWrite != null,
+      'fullWritePending':_pendingFull || _activeFull || (_tip == null && _hasWrites),
+      'writesCoalesced':_coalesced,
+      'writePending':_hasWrites,'deferredWriteFailed':_writeFailed,
+      'writeRetryScheduled':_retryTimer != null,
+      'writeConflict':_retryConflict,
+      'writeRetriesThisSession':_retryAttempts,
+      'writeRetriesExhausted':_writeFailed && _retryCount >= _retryDelaysMs.length,
       'cleanupJobs':_cleanupJobs,'cleanupPending':_cleanupPending,
       'segments':depth,'baseBytes':_baseBytes,'deltaBytes':_deltaBytes,
       'compactions':_compactions,'lastReason':_lastReason,
@@ -129,7 +146,7 @@ class _DeltaStore {
       'depth limit ${policy.depth}, size limit ${policy.bytes} bytes from ${policy.minDepth} segments, '
       'auto compactions $_compactions (last: $_lastReason)'
       ', background ${this._backgroundState}'
-      '${_pendingWrite != null ? ", write pending" : ""}'
+      '${_hasWrites ? ", write pending" : ""}'
       '${_writeFailed ? ", deferred write failed" : ""}'
       '${_deferred ? ", compaction pending" : ""}'
       '${_cleanupPending ? ", cleanup pending" : ""}';
@@ -153,6 +170,7 @@ class _DeltaStore {
       jsonDecode(utf8.decode(gzip.decode(data))) as _RpcMap;
 
   void reset() {
+    _clearPendingWrite();
     this._cancelQueued();
     _live = {};
     _tip = null;
@@ -221,13 +239,20 @@ class _DeltaStore {
     timer.stop();
     _perf.record('restore',timer.elapsedMicroseconds);
     if (depth > 1) _perf.record('replay',replayUs);
+    return result;
+  }
+
+  // The reader isolate never schedules maintenance or publishes files.
+  // Resume only after validation and handoff to the owning graph.
+  void resumeAfterRestore(_ProjectActivity shared) {
+    activity = shared;
+    if (_tip == null || _closed) return;
     if (_reason(depth,_deltaBytes) != null) {
       this._schedule();
     } else {
-      this._scheduleCleanup(visited);
+      this._scheduleCleanup(_live);
     }
-    _checkpoint();
-    return result;
+    unawaited(this._saveProfile());
   }
 
   // Values are immutable once published by a parser or provider.
@@ -245,103 +270,169 @@ class _DeltaStore {
     }
   }
 
-  void commit(_RpcMap metadata, Map<String,Map<String,Object>> sections,
-      Object Function(String,Object) encode, {bool compact = false}) {
-    // Each caller provides the entire current snapshot. Coalesce only while
-    // maintenance owns the writer slot, retaining a requested full rewrite.
-    if (_maintenanceLock != null) {
-      final snapshot = {
-        for (final e in sections.entries) e.key:Map<String,Object>.of(e.value),
-      };
-      _pendingFull = _pendingFull || compact;
-      _pendingWrite = () => commit(metadata,snapshot,encode,compact:_pendingFull);
-      return;
+  void _clearPendingWrite() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _pendingWrite = null;
+    _retryCount = 0;
+    _pendingFull = _writeFailed = false;
+    _retryConflict = false;
+  }
+
+  Future<void> _flushPendingWrite({bool closing = false}) async {
+    final write = _pendingWrite;
+    if (_activeWrite != null || write == null || _maintenanceLock != null || _retryConflict) return;
+    if (!closing && (_retryTimer != null ||
+        (_writeFailed && _retryCount >= _retryDelaysMs.length))) return;
+    if (_writeFailed) {
+      _retryAttempts++;
+      _retryCount++;
     }
-    final schema = jsonEncode(metadata);
-    directory.createSync(recursive:true);
-    if (FileSystemEntity.typeSync(directory.path,followLinks:false) !=
-        FileSystemEntityType.directory) throw const FormatException();
-    final lock = _lockFile.openSync(mode:FileMode.append);
+    final done = Completer<void>();
+    _activeWrite = done;
+    _pendingWrite = null;
+    final full = _pendingFull || _tip == null;
+    _activeFull = full;
+    _pendingFull = false;
+    var success = false;
     try {
-      lock.lockSync(FileLock.exclusive);
-      final timer = Stopwatch()..start();
-      final full = compact || _tip == null ||
-          !_part(_tip!).existsSync() || !head.existsSync();
-      final changes = <String,_RpcMap>{};
-      var count = 0, deletions = 0;
-      for (final section in sections.entries) {
-        final old = full ? const <String,Object>{} :
-            _previous[section.key] ?? const <String,Object>{};
-        final delta = changes[section.key] = <String,dynamic>{};
-        for (final e in section.value.entries) {
-          final before = old[e.key];
-          if (before == e.value) continue;
-          if (before is Set<String> && e.value is Set<String>) {
-            final now = e.value as Set<String>;
-            if (before.length == now.length && before.containsAll(now)) continue;
-          }
-          final value = encode(section.key,e.value);
-          if (before != null && jsonEncode(encode(section.key,before)) == jsonEncode(value)) continue;
-          delta[e.key] = value;
-          count++;
-        }
-        for (final path in old.keys) {
-          if (section.value.containsKey(path)) continue;
-          delta[path] = null;
-          deletions++;
-        }
-      }
-      written = removed = bytes = 0;
-      if (full || schema != _schema || count + deletions > 0) {
-        final packed = gzip.encode(utf8.encode(jsonEncode({
-          'parent':full ? null : _tip,'changes':changes,
-        })));
-        _publish(metadata,packed,full:full);
-        timer.stop();
-        _perf.record(full ? 'full' : 'delta',timer.elapsedMicroseconds);
-        written = count;
-        removed = deletions;
-        if (full) {
-          this._cancelQueued();
-        } else if (_reason(depth,_deltaBytes) != null) {
-          this._schedule();
-        }
-        if (full || _perf.pending >= 8) _checkpoint();
-      }
-      for (final section in sections.entries) {
-        remember(section.key,section.value);
-      }
-      _writeFailed = false;
+      await write(full);
+      success = true;
+      _retryCount = 0;
+      _retryConflict = _writeFailed = false;
+    } on FileSystemException {
+      _writeFailed = true;
+      if (closing || _closed || _retryCount >= _retryDelaysMs.length) return;
+      _retryTimer = Timer(Duration(milliseconds:_retryDelaysMs[_retryCount]), () {
+        _retryTimer = null;
+        if (!_closed) unawaited(_flushPendingWrite());
+      });
+    } catch (_) {
+      // Repeating a serialization failure with identical input cannot help.
+      _writeFailed = true;
+      _retryCount = _retryDelaysMs.length;
     } finally {
-      lock.closeSync();
+      if (!success) {
+        if (_pendingFull) {
+          _retryConflict = _writeFailed = false;
+          _retryCount = 0;
+          _retryTimer?.cancel();
+          _retryTimer = null;
+        }
+        _pendingWrite ??= write;
+        _pendingFull = _pendingFull || full;
+      }
+      _activeFull = false;
+      _activeWrite = null;
+      done.complete();
+      if (!_closed && (success || !_writeFailed)) unawaited(_flushPendingWrite());
     }
   }
 
-  void _publish(_RpcMap metadata, List<int> packed,
-      {required bool full}) {
-    final id = sha256.convert(packed).toString();
-    final pointer = gzip.encode(utf8.encode(jsonEncode({
-      'layout':'segments-1','meta':metadata,'tip':id,
-      'compactions':_compactions,'lastReason':_lastReason,
-      if (structural) 'recentEdits':activity.timestamps,
-    })));
-    _replace(_part(id),packed);
-    _replace(head,pointer);
-    _tip = id;
-    _schema = jsonEncode(metadata);
-    bytes = packed.length + pointer.length;
-    if (full) {
-      depth = 1;
-      _baseBytes = packed.length;
-      _deltaBytes = 0;
-      _deferred = false;
-      _live = {id};
-      this._scheduleCleanup(_live);
-    } else {
-      _live.add(id);
-      depth++;
-      _deltaBytes += packed.length;
+  void commit(_RpcMap metadata, Map<String,Map<String,Object>> sections,
+      Object Function(String,Object) encode, {bool compact = false}) {
+    // A newer complete snapshot supersedes every outstanding retry.
+    if (_closed) return;
+    if (_pendingWrite != null) _coalesced++;
+    final snapshot = {
+      for (final e in sections.entries) e.key:Map<String,Object>.of(e.value),
+    };
+    final exhausted = _retryCount >= _retryDelaysMs.length;
+    if ((exhausted && !_retryConflict) || compact) {
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      _retryCount = 0;
+      _writeFailed = false;
+      _retryConflict = false;
     }
+    _pendingFull = _pendingFull || compact;
+    _pendingWrite = (full) => _writeSnapshot(metadata,snapshot,encode,full);
+    unawaited(_flushPendingWrite());
+  }
+
+  _SegmentJob _fullJob(_RpcMap metadata, _Rows sections, _RowEncoder encode) =>
+      (path:head.path,tip:null,metadata:metadata,schema:_schema,
+       changes:sections,before:const <String,Map<String,Object>>{},encode:encode,
+       total:_compactions,reason:_lastReason,edits:structural ? activity.timestamps : null);
+
+  Future<_SegmentJob> _deltaJob(_RpcMap metadata, _Rows sections,
+      _RowEncoder encode) async {
+    final changes = <String,Map<String,Object?>>{};
+    final before = <String,Map<String,Object>>{};
+    var scanned = 0;
+    final edits = structural ? activity.timestamps : null;
+    for (final section in sections.entries) {
+      final old = _previous[section.key] ?? const <String,Object>{};
+      final delta = changes[section.key] = <String,Object?>{};
+      final prior = before[section.key] = <String,Object>{};
+      for (final e in section.value.entries) {
+        if (++scanned % 1024 == 0) await Future<void>.delayed(Duration.zero);
+        final previous = old[e.key];
+        if (previous == e.value) continue;
+        if (previous is Set<String> && e.value is Set<String>) {
+          final now = e.value as Set<String>;
+          if (previous.length == now.length && previous.containsAll(now)) continue;
+        }
+        if (previous != null) prior[e.key] = previous;
+        delta[e.key] = e.value;
+      }
+      for (final key in old.keys) {
+        if (++scanned % 1024 == 0) await Future<void>.delayed(Duration.zero);
+        if (!section.value.containsKey(key)) delta[key] = null;
+      }
+    }
+    return (path:head.path,tip:_tip,metadata:metadata,
+        schema:_schema,changes:changes,before:before,encode:encode,
+        total:_compactions,reason:_lastReason,edits:edits);
+  }
+
+  Future<void> _writeSnapshot(_RpcMap metadata, _Rows sections,
+      _RowEncoder encode, bool compact) async {
+    var job = compact || _tip == null ? _fullJob(metadata,sections,encode)
+        : await _deltaJob(metadata,sections,encode);
+    var result = await _writeInBackground(job);
+    if (result.missing) {
+      _activeFull = true;
+      job = _fullJob(metadata,sections,encode);
+      result = await _writeInBackground(job,missingTip:_tip);
+    }
+    if (result.conflict) {
+      _retryConflict = true;
+      throw StateError('Cache advanced during write');
+    }
+    _adopt(job,result,sections);
+    if (_perf.pending >= 8 || job.tip == null) await this._saveProfile();
+  }
+
+  void _adopt(_SegmentJob job, _SegmentResult result, _Rows sections) {
+    written = result.count;
+    removed = result.removed;
+    bytes = result.bytes;
+    final id = result.id;
+    if (id != null) {
+      _tip = id;
+      _schema = jsonEncode(job.metadata);
+      final full = job.tip == null;
+      _perf.record(full ? 'full' : 'delta',result.micros);
+      if (full) {
+        this._cancelQueued();
+        depth = 1;
+        _baseBytes = result.length;
+        _deltaBytes = 0;
+        _deferred = false;
+        _live = {id};
+        if (!_closed) this._scheduleCleanup(_live);
+      } else {
+        _live.add(id);
+        depth++;
+        _deltaBytes += result.length;
+        if (_reason(depth,_deltaBytes) != null) this._schedule();
+      }
+    }
+    for (final section in sections.entries) {
+      _previous[section.key] = section.value;
+    }
+    _writeFailed = false;
   }
 
   Future<bool> _obsolete(FileSystemEntity entry, Set<String> live) async {

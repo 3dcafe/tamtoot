@@ -120,6 +120,7 @@ class _LspGraph {
 
   Future<void> refresh(_ProjectIndex index, bool force) async {
     final libs = _Libraries(index.units,index.package,index.packageAliases);
+    final updates = <Future<void>>[];
     for (final server in ['typescript','csharp']) {
       final options = config[server];
       final files = <String,_Unit>{
@@ -137,11 +138,12 @@ class _LspGraph {
       if (!enabled) continue;
       final session = sessions.putIfAbsent(server,
           () => _LspSession(this,server,index.root,options as _RpcMap,index.cache));
-      session.update(files,libs,{
+      updates.add(session.update(files,libs,{
         for (final e in manifests.entries)
           if ((server == 'typescript') == _isScriptManifest(e.key)) e.key:e.value,
-      },force);
+      },force));
     }
+    await Future.wait(updates);
     if (config.isNotEmpty) _fallback = 'LSP: no enabled matching server.';
     activity();
   }
@@ -203,7 +205,8 @@ class _LspSession {
     _completedSinceSave = 0;
   }
 
-  void update(Map<String,_Unit> next,_Libraries libraries,Map<String,String> configs,bool force) {
+  Future<void> update(Map<String,_Unit> next,_Libraries libraries,
+      Map<String,String> configs,bool force) async {
     final changed = <String>{
       for (final p in {...files.keys,...next.keys})
         if (files[p]?.digest != next[p]?.digest) p,
@@ -234,9 +237,11 @@ class _LspSession {
     client.cancelAnalysis();
     final dirty = rebuild ? {...files.keys,...next.keys} : _dependents(next,changed);
     if (initial && !force) {
-      final restored = disk.restore(environment,
+      final restored = await disk.restore(environment,
           {for (final u in next.values) u.path:u.digest},_reverse(next),_decodeLsp);
+      if (disk.reader.cancelled) return;
       graph.results.addAll(restored);
+      if (restored.isNotEmpty) graph.needsLink = true;
       disk.reused = restored.length;
       dirty.removeAll(restored.keys);
       changed.removeAll(restored.keys);

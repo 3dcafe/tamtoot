@@ -85,7 +85,8 @@ Map<String,String> _packageRoots(String root) {
 }
 
 extension _ExternalPackages on _ProjectIndex {
-  int _loadPackages(String? local, Set<String> seen, int bytes, bool force, bool verify) {
+  int _loadPackages(String? local, Set<String> seen, int bytes, bool force, bool verify,
+      _SourceBuffer buffer) {
     final roots = _packageRoots(root);
     final queue = seen.where((p) => p.endsWith('.dart')).toList();
     final attempted = <String>{};
@@ -129,7 +130,7 @@ extension _ExternalPackages on _ProjectIndex {
             continue;
           }
           final stat = file.statSync();
-          if (stat.type != FileSystemEntityType.file || stat.size > 1024*1024) {
+          if (stat.type != FileSystemEntityType.file || stat.size > _SourceBuffer.limit) {
             skipped++;
             continue;
           }
@@ -145,16 +146,15 @@ extension _ExternalPackages on _ProjectIndex {
             queue.add(target);
             continue;
           }
-          final code = file.readAsStringSync();
-          stamps[target] = stamp;
-          externalPaths[target] = real;
-          final digest = sha256.convert(utf8.encode(code)).toString();
+          final digest = buffer.read(file,stat.size);
           if (force || units[target]?.digest != digest) {
-            units[target] = _Unit(target,digest,code);
+            units[target] = _Unit(target,digest,buffer.decode());
             changed++;
           } else if (generation == 0) {
             cache.reused++;
           }
+          stamps[target] = stamp;
+          externalPaths[target] = real;
           seen.add(target);
           queue.add(target);
         } on Exception {

@@ -48,7 +48,11 @@ extension _BackgroundCompaction on _DeltaStore {
   Future<void> _stopCompaction() async {
     _closed = true;
     _cancelQueued();
+    _retryTimer?.cancel();
+    _retryTimer = null;
     await _maintenanceLock?.future;
+    await _activeWrite?.future;
+    await _flushPendingWrite(closing:true);
     _checkpoint();
   }
 
@@ -112,6 +116,7 @@ extension _BackgroundCompaction on _DeltaStore {
     _maintenanceLock = done;
     RandomAccessFile? lock;
     try {
+      await _activeWrite?.future;
       lock = await _lockFile.open(mode:FileMode.append);
       await lock.lock(FileLock.exclusive);
       return await action();
@@ -120,14 +125,9 @@ extension _BackgroundCompaction on _DeltaStore {
         await lock?.close();
       } finally {
         _maintenanceLock = null;
-        final write = _pendingWrite;
-        _pendingWrite = null;
         try {
-          write?.call();
-        } catch (_) {
-          _writeFailed = true;
+          if (!_closed) unawaited(_flushPendingWrite());
         } finally {
-          _pendingFull = false;
           done.complete();
         }
       }
