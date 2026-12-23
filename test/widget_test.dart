@@ -19,6 +19,31 @@ import 'package:tamtoot/core/filesystem/filesystem.dart';
 import 'package:tamtoot/platform/ssh_secrets/native_ssh_secrets.dart';
 
 void main() {
+  testWidgets('Clear Output keeps previously polled agent events cleared', (tester) async {
+    final session = await testSession();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sessionProvider.overrideWithValue(session)],
+        child: const TamtootApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    session.logAgentEvent('s', 'a', 0, 'old diagnostic');
+    session.logAgentEvent('s', 'a', 0, 'old diagnostic');
+    expect(session.output.where((e) => e.contains('old diagnostic')), hasLength(1));
+    await tester.tap(find.text('Output').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('output-clear')));
+    await tester.pumpAndSettle();
+    session.logAgentEvent('s', 'a', 0, 'old diagnostic');
+    expect(session.output, isEmpty);
+    session.logAgentEvent('s', 'b', 0, 'new diagnostic');
+    expect(session.output.single, contains('new diagnostic'));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    await tester.runAsync(session.dispose);
+  });
+
   for (final platform in [
     TargetPlatform.windows,
     TargetPlatform.macOS,

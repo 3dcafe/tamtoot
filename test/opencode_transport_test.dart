@@ -72,6 +72,27 @@ ProviderConfig _provider(int port) => ProviderConfig(
 );
 
 void main() {
+  test('cancelling an unanswered provider request closes its socket', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    final received = Completer<void>();
+    final disconnected = Completer<void>();
+    server.listen((socket) {
+      addTearDown(socket.destroy);
+      socket.listen((bytes) {
+        if (!received.isCompleted) received.complete();
+      }, onDone: () => disconnected.complete());
+    });
+    final sub = LlmClient().stream(LlmRequest(
+      provider: _provider(server.port),
+      model: 'test',
+      messages: [LlmMessage(role: 'user', text: 'test')],
+    )).listen((_) {});
+    await received.future.timeout(const Duration(seconds: 3));
+    await sub.cancel();
+    await disconnected.future.timeout(const Duration(seconds: 3));
+  });
+
   test(
     'LiteLLM model discovery and chat preserve /v1 and send bearer auth',
     () async {
@@ -220,6 +241,7 @@ void main() {
         'shell',
         'glob',
         'grep',
+        'code_graph',
         'update_plan',
       ]);
       expect(sent.first['function']['parameters']['type'], 'object');

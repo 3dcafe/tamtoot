@@ -10,6 +10,12 @@ import 'package:tamtoot/core/opencode/runner.dart';
 import 'package:tamtoot/core/opencode/session.dart';
 import 'package:tamtoot/core/opencode/tools.dart';
 
+class LateClient extends LlmClient {
+  final events = StreamController<LlmEvent>();
+  @override
+  Stream<LlmEvent> stream(LlmRequest request) => events.stream;
+}
+
 class ScriptClient extends LlmClient {
   ScriptClient(this.respond, {this.failFirstStream});
   final LlmException? failFirstStream;
@@ -69,6 +75,119 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 5));
       }
     }).timeout(const Duration(seconds: 5));
+  }
+
+  test('stop during prompt persistence never starts the provider', () async {
+    final client = ScriptClient((_) => [LlmFinish('stop')]);
+    final runner = SessionRunner(
+      root: root.path, config: config, store: store, client: client,
+    );
+    final prompt = runner.prompt(session, 'Создай файл late.txt');
+    await runner.stop(session.id).timeout(const Duration(seconds: 3));
+    await prompt;
+    expect(client.requests, isEmpty);
+    expect(runner.isBusy(session.id), isFalse);
+  });
+
+  test('stop discards queued and late writes', () async {
+    final client = LateClient();
+    final runner = SessionRunner(
+      root: root.path, config: config, store: store, client: client,
+    );
+    final listening = Completer<void>();
+    client.events.onListen = listening.complete;
+    await runner.prompt(session, 'Создай файл late.txt');
+    await listening.future.timeout(const Duration(seconds: 3));
+    final write = LlmToolCallEvent(LlmToolCall(
+      id: 'late', name: 'write', arguments: {'path': 'late.txt', 'content': 'oops'},
+    ));
+    client.events.add(write);
+    await Future<void>.delayed(Duration.zero);
+    await runner.stop(session.id).timeout(const Duration(seconds: 3));
+    client.events.add(write);
+    client.events.add(LlmFinish('stop'));
+    await client.events.close();
+    expect(runner.isBusy(session.id), isFalse);
+    expect(await File('${root.path}/late.txt').exists(), isFalse);
+    expect(session.messages.last.finish, 'aborted');
+  });
+
+  test('stop during tool execution prevents deferred writes', () async {
+    final started = Completer<void>();
+    final resume = Completer<void>();
+    final write = defaultTools().firstWhere((tool) => tool.name == 'write');
+    final runner = SessionRunner(
+      root: root.path, config: config, store: store,
+      tools: [
+        Tool(name: 'write', description: 'write', parameters: {}, execute: (args, ctx) async {
+          started.complete();
+          await resume.future;
+          return write.execute(args, ctx);
+        }),
+      ],
+      client: ScriptClient((_) => [
+        LlmToolCallEvent(LlmToolCall(
+          id: 'slow', name: 'write', arguments: {'path': 'late.txt', 'content': 'oops'},
+        )),
+        LlmFinish('tool-calls'),
+      ]),
+    );
+    await runner.prompt(session, 'Создай файл late.txt');
+    await started.future.timeout(const Duration(seconds: 3));
+    final stopping = runner.stop(session.id);
+    resume.complete();
+    await stopping;
+    expect(await File('${root.path}/late.txt').exists(), isFalse);
+  });
+
+  const createRequest = 'Создай файл helloworld.txt с текстом привет мир';
+  const textWrite =
+      '{"name":"write","arguments":{"path":"helloworld.txt","content":"привет мир"}}';
+
+  test('bare write JSON creates the requested file through the tool', () async {
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      if (client.requests.length == 1) {
+        return [
+          LlmTextDelta(textWrite.substring(0, 20)),
+          LlmTextDelta(textWrite.substring(20)),
+          LlmFinish('stop'),
+        ];
+      }
+      expect(request.messages.last.toolName, 'write');
+      return [LlmTextDelta('Готово'), LlmFinish('stop')];
+    });
+    await run(
+      SessionRunner(root: root.path, config: config, store: store, client: client),
+      createRequest,
+    );
+    expect(client.requests, hasLength(2));
+    expect(await File('${root.path}/helloworld.txt').readAsString(), 'привет мир');
+  });
+
+  for (final scenario in ['chat', 'existing', 'prose', 'other path', 'negated']) {
+    test('text write is ignored for $scenario', () async {
+      final file = File('${root.path}/helloworld.txt');
+      if (scenario == 'existing') await file.writeAsString('original');
+      final client = ScriptClient((_) => [
+        LlmTextDelta(scenario == 'prose' ? 'Example: $textWrite' : textWrite),
+        LlmFinish('stop'),
+      ]);
+      await run(
+        SessionRunner(root: root.path, config: config, store: store, client: client),
+        switch (scenario) {
+          'other path' => createRequest.replaceFirst('helloworld', 'other'),
+          'negated' => 'Не $createRequest',
+          _ => createRequest,
+        },
+        mode: scenario == 'chat' ? AgentMode.chat : AgentMode.agent,
+      );
+      if (scenario == 'existing') {
+        expect(await file.readAsString(), 'original');
+      } else {
+        expect(await file.exists(), isFalse);
+      }
+    });
   }
 
   test(

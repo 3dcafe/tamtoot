@@ -54,7 +54,22 @@ class ToolFailure implements Exception {
 }
 
 class ToolContext {
-  ToolContext({required this.root, required this.sessionId, required this.callId});
+  ToolContext({
+    required this.root,
+    required this.sessionId,
+    required this.callId,
+    this.isCancelled,
+    this.onProcess,
+  });
+
+  final bool Function()? isCancelled;
+  final void Function(Process?)? onProcess;
+
+  void checkActive() {
+    if (isCancelled?.call() == true) {
+      throw const ToolFailure('Tool execution interrupted');
+    }
+  }
 
   /// Absolute project root; relative tool paths resolve against it.
   final String root;
@@ -353,7 +368,9 @@ Tool _write() => Tool(
       }
     }
     try {
+      context.checkActive();
       await file.parent.create(recursive: true);
+      context.checkActive();
       await file.writeAsBytes(bytes);
     } on IOException catch (e) {
       final platformHint = Platform.isAndroid || Platform.isIOS
@@ -681,6 +698,7 @@ Tool _edit() => Tool(
       );
     }
     try {
+      context.checkActive();
       await file.writeAsBytes([
         if (hasBom || replaced.startsWith('\u{FEFF}')) ...[0xef, 0xbb, 0xbf],
         ...utf8.encode(
@@ -756,11 +774,13 @@ Tool _shell() => Tool(
     }
     final timeoutMs = (input['timeout'] as num?)?.toInt() ?? _shellDefaultTimeoutMs;
 
+    context.checkActive();
     final process = await Process.start(
       Platform.isWindows ? 'cmd.exe' : '/bin/sh',
       Platform.isWindows ? ['/c', command] : ['-c', command],
       workingDirectory: workdir,
     );
+    context.onProcess?.call(process);
     // Tool calls are non-interactive. Give commands EOF unless they
     // provide their own input through a pipe or redirection.
     unawaited(process.stdin.close());
@@ -787,7 +807,9 @@ Tool _shell() => Tool(
       process.kill(ProcessSignal.sigkill);
       exitCode = await process.exitCode;
     }
+    context.onProcess?.call(null);
     await done;
+    context.checkActive();
 
     var output = [
       if (stdout.isNotEmpty) stdout.toString().trimRight(),
@@ -802,6 +824,7 @@ Tool _shell() => Tool(
       final file = File(
         '${dir.path}${Platform.pathSeparator}${context.callId}.txt',
       );
+      context.checkActive();
       await file.writeAsString(output);
       savedTo = file.path;
       output = output.substring(0, _shellOutputCap);

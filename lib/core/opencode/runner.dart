@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -126,6 +127,37 @@ class RetryPolicy {
   }
 }
 
+// Some local models emit a bare JSON object instead of a native tool call.
+// Only recover explicit file requests. Never interpret prose or shell commands.
+LlmToolCall? _textWrite(String text, String task, String id) {
+  if (!RegExp(
+    r'(?:^|\s)(?:создай|создать|запиши|записать|напиши|сделай|create|write)\s',
+    caseSensitive: false,
+  ).hasMatch(task) ||
+      RegExp(r'\b(?:do not|never|don.t)\b|(?:^|\s)не\s', caseSensitive: false)
+          .hasMatch(task)) {
+    return null;
+  }
+  final Object? data;
+  try {
+    data = jsonDecode(text);
+  } on FormatException {
+    return null;
+  }
+  if (data is! Map || data.length != 2 || data['name'] != 'write') return null;
+  final args = data['arguments'];
+  if (args is! Map<String, dynamic> || args.length != 2) return null;
+  final path = args['path'];
+  final content = args['content'];
+  if (path is! String || content is! String || content.length > 4096 ||
+      !RegExp(r'^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$', unicode: true).hasMatch(path) ||
+      !RegExp('(?<![\\p{L}\\p{N}_./\\\\-])${RegExp.escape(path)}(?![\\p{L}\\p{N}_/-]|\\.\\w)', unicode: true).hasMatch(task) ||
+      !task.contains(content.trim())) {
+    return null;
+  }
+  return LlmToolCall(id: id, name: 'write', arguments: args);
+}
+
 class SessionRunner {
   SessionRunner({
     required this.root,
@@ -239,9 +271,14 @@ class SessionRunner {
     ).hasMatch(requestText);
     _busy.add(session.id);
     var cancelled = false;
+    final stopped = Completer<void>();
+    Process? activeProcess;
     void Function()? cancelActiveStream;
     _aborts[session.id] = () {
+      if (cancelled) return;
       cancelled = true;
+      stopped.complete();
+      activeProcess?.kill(ProcessSignal.sigkill);
       web.close();
       mcp?.close();
       cancelActiveStream?.call();
@@ -333,6 +370,7 @@ class SessionRunner {
         // is cancelable so abort interrupts a stalled stream immediately,
         // mirroring fiber interruption in opencode's step.ts.
         while (true) {
+          if (cancelled) break;
           failure = null;
           final stream = _client.stream(request);
           final done = Completer<void>();
@@ -411,7 +449,10 @@ class SessionRunner {
             break;
           }
           if (outputStarted) break;
-          await Future<void>.delayed(Duration(milliseconds: decision.delayMs));
+          await Future.any([
+            stopped.future,
+            Future<void>.delayed(Duration(milliseconds: decision.delayMs)),
+          ]);
           if (cancelled) break;
         }
 
@@ -464,6 +505,25 @@ class SessionRunner {
           return;
         }
 
+        if (mode == AgentMode.agent &&
+            !maxStepsEntered &&
+            !changed &&
+            calls.isEmpty &&
+            finish == 'stop' &&
+            textPart != null &&
+            activeTools.any((tool) => tool.name == 'write')) {
+          final recovered = _textWrite(textPart!.text, task, _newId());
+          if (recovered != null &&
+              await FileSystemEntity.type(
+                    '$root/${recovered.arguments['path']}',
+                    followLinks: false,
+                  ) ==
+                  FileSystemEntityType.notFound) {
+            assistant.parts.remove(textPart);
+            calls.add(recovered);
+            finish = 'tool-calls';
+          }
+        }
         final emptyOllamaTruncation =
             resolved.provider.type == 'ollama' &&
             finish == 'length' &&
@@ -687,10 +747,21 @@ class SessionRunner {
                 );
               }
             }
+            if (cancelled) return;
             final result = await tool.execute(
               sanitizedArgs,
-              ToolContext(root: root, sessionId: session.id, callId: call.id),
+              ToolContext(
+                root: root,
+                sessionId: session.id,
+                callId: call.id,
+                isCancelled: () => cancelled,
+                onProcess: (process) {
+                  activeProcess = process;
+                  if (cancelled) process?.kill(ProcessSignal.sigkill);
+                },
+              ),
             );
+            if (cancelled) return;
             if (graphQuery != null) {
               if (graphQuery.$1 == 'reindex') graphQueries.clear();
               graphQueries.add(graphQuery);
@@ -747,6 +818,7 @@ class SessionRunner {
               ..status = 'error'
               ..error = 'Tool failed: $e';
           }
+          if (cancelled) return;
           unchangedCalls = unchangedCall == null
               ? 0
               : unchangedCall == previousUnchangedCall
@@ -799,11 +871,14 @@ class SessionRunner {
         }
       }
     } catch (error) {
-      _appendError(session, briefError(error));
+      if (!cancelled) _appendError(session, briefError(error));
       await store.persist(session);
     } finally {
       web.close();
       mcp?.close();
+      if (cancelled) {
+        _settleUnsettledTools(session, 'Tool execution interrupted');
+      }
       userMessage.durationMs = turnTimer.elapsedMilliseconds;
       try {
         await store.persist(session);

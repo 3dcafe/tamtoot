@@ -219,6 +219,9 @@ class _AgentPanelState extends State<AgentPanel> {
         final entry = _toEntry(message, previousReplyMs);
         if (entry.blocks.isEmpty && entry.role != 'user') continue;
         entries.add(entry);
+        if (info is Map && info['id'] is String) {
+          _logAgentErrors(id, info['id'] as String, entry);
+        }
         if (entry.role == 'assistant' && !entry.diagnostic) {
           previousReplyMs = entry.createdMs;
         }
@@ -228,8 +231,6 @@ class _AgentPanelState extends State<AgentPanel> {
         final state = status[id];
         _busy = state is Map && '${state['type'] ?? state}' != 'idle';
       });
-      // Log agent errors to the session Output panel.
-      _logAgentErrors(entries);
       _scrollToEnd();
     } catch (_) {
       // Transient poll failures are ignored; the next tick retries.
@@ -394,30 +395,14 @@ class _AgentPanelState extends State<AgentPanel> {
   }
 
   /// Log agent errors and diagnostics to the session Output panel.
-  void _logAgentErrors(List<_ChatEntry> entries) {
-    final session = widget.session;
-    // Find tool errors and log them to the Output panel.
-    for (final entry in entries) {
-      for (final block in entry.blocks) {
-        if (block.kind == 'tool' && block.status == 'error' && block.output != null) {
-          final toolName = block.text;
-          final errorMsg = block.output!;
-          // Truncate very long error messages
-          final displayMsg = errorMsg.length > 500
-              ? '${errorMsg.substring(0, 500)}…'
-              : errorMsg;
-          session.log('Agent [$toolName]: $displayMsg', error: true);
-        }
-      }
-    }
-    // Log diagnostic messages (agent warnings)
-    for (final entry in entries) {
-      if (entry.diagnostic) {
-        for (final block in entry.blocks) {
-          if (block.kind == 'text' && block.text.isNotEmpty) {
-            session.log('Agent: ${block.text}', error: true);
-          }
-        }
+  void _logAgentErrors(String id, String messageId, _ChatEntry entry) {
+    for (final (index, block) in entry.blocks.indexed) {
+      final output = block.output;
+      if (block.kind == 'tool' && block.status == 'error' && output != null) {
+        final display = output.length > 500 ? '${output.substring(0, 500)}…' : output;
+        widget.session.logAgentEvent(id, messageId, index, 'Agent [${block.text}]: $display');
+      } else if (entry.diagnostic && block.kind == 'text' && block.text.isNotEmpty) {
+        widget.session.logAgentEvent(id, messageId, index, 'Agent: ${block.text}');
       }
     }
   }

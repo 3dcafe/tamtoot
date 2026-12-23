@@ -236,21 +236,25 @@ String briefError(Object error) {
 
 /// Streaming LLM client over `dart:io` HTTP.
 class LlmClient {
-  LlmClient({HttpClient? httpClient})
-    : _http =
-          httpClient ??
-          (HttpClient()..connectionTimeout = const Duration(seconds: 30));
+  LlmClient({HttpClient? httpClient}) : _http = httpClient;
 
-  final HttpClient _http;
+  final HttpClient? _http;
 
   Stream<LlmEvent> stream(LlmRequest request) {
-    final controller = StreamController<LlmEvent>();
+    // Each live response owns its connection so Stop cannot interrupt another session.
+    final http = _http ??
+        (HttpClient()..connectionTimeout = const Duration(seconds: 30));
+    final controller = StreamController<LlmEvent>(
+      onCancel: () {
+        if (_http == null) http.close(force: true);
+      },
+    );
     () async {
       try {
         if (request.provider.type == 'ollama') {
-          await _streamOllama(request, controller);
+          await _streamOllama(request, controller, http);
         } else {
-          await _streamOpenAiCompatible(request, controller);
+          await _streamOpenAiCompatible(request, controller, http);
         }
         await controller.close();
       } on LlmException catch (e) {
@@ -284,12 +288,13 @@ class LlmClient {
   }
 
   Future<HttpClientResponse> _post(
+    HttpClient http,
     Uri url,
     Map<String, dynamic> body, {
     String? apiKey,
     Duration timeout = const Duration(minutes: 5),
   }) async {
-    final request = await _http.postUrl(url);
+    final request = await http.postUrl(url);
     request.headers.contentType = ContentType.json;
     if (apiKey != null && apiKey.isNotEmpty) {
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $apiKey');
@@ -371,6 +376,7 @@ class LlmClient {
   Future<void> _streamOllama(
     LlmRequest request,
     StreamController<LlmEvent> sink,
+    HttpClient http,
   ) async {
     final provider = request.provider;
     final base = Uri.parse(provider.baseURL);
@@ -386,6 +392,7 @@ class LlmClient {
       name: 'tamtoot.opencode',
     );
     final response = await _post(
+      http,
       base.resolve('/api/chat'),
       {
         'model': request.model,
@@ -509,9 +516,10 @@ class LlmClient {
   Future<void> _streamOpenAiCompatible(
     LlmRequest request,
     StreamController<LlmEvent> sink,
+    HttpClient http,
   ) async {
     final endpoint = request.provider.compatibleEndpoint('chat/completions');
-    final response = await _post(endpoint, {
+    final response = await _post(http, endpoint, {
       'model': request.model,
       'messages': _openAiMessages(request),
       if (request.tools.isNotEmpty && request.toolChoice != 'none')

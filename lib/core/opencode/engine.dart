@@ -27,6 +27,8 @@ class OpencodeEngine {
   final SessionStore _store;
   OpencodeConfig? _config;
   SessionRunner? _runner;
+  final _starting = <String, Object>{};
+  final _active = <String, SessionRunner>{};
   bool? _writeAccessible;
 
   /// Check whether the project directory is writable.
@@ -106,7 +108,8 @@ class OpencodeEngine {
       (await _store.create(title: title ?? 'Tamtoot session')).id;
 
   Future<void> deleteSession(String id) async {
-    await _runner?.stop(id);
+    await abort(id);
+    _active.remove(id);
     await _store.delete(id);
   }
 
@@ -126,31 +129,40 @@ class OpencodeEngine {
     String? agent,
     AgentMode mode = AgentMode.agent,
   }) async {
-    final session = await _store.get(sessionId);
-    if (session == null) {
-      throw OpencodeException('Session not found: $sessionId');
+    if (_starting.containsKey(sessionId) || _active[sessionId]?.isBusy(sessionId) == true) {
+      throw const OpencodeException('The agent is already working on this session.');
     }
-    final runner = await _resolveRunner();
+    final token = Object();
+    _starting[sessionId] = token;
     try {
+      final session = await _store.get(sessionId);
+      if (session == null) throw OpencodeException('Session not found: $sessionId');
+      final runner = await _resolveRunner();
+      if (_starting[sessionId] != token) return;
+      _active[sessionId] = runner;
       await runner.prompt(session, text, mode: mode);
     } on Exception catch (e) {
       throw OpencodeException('$e');
+    } finally {
+      if (_starting[sessionId] == token) _starting.remove(sessionId);
     }
   }
 
   Future<void> abort(String sessionId) async {
-    final runner = await _resolveRunner();
-    runner.abort(sessionId);
+    _starting.remove(sessionId);
+    await _active[sessionId]?.stop(sessionId);
   }
 
   /// Map of session id → status (`idle` | `busy`), the port of
   /// `GET /session/status`.
   Future<Map<String, dynamic>> sessionStatus() async {
-    final runner = await _resolveRunner();
     final result = <String, dynamic>{};
     for (final session in await _store.list()) {
       result[session.id] = {
-        'type': runner.isBusy(session.id) ? 'busy' : 'idle',
+        'type': _starting.containsKey(session.id) ||
+                _active[session.id]?.isBusy(session.id) == true
+            ? 'busy'
+            : 'idle',
       };
     }
     return result;

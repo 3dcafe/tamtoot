@@ -753,14 +753,14 @@ class _IdeShellState extends ConsumerState<IdeShell> {
                   const SizedBox(width: 12),
                   const Text('Output', style: TextStyle(fontSize: 12)),
                   const Spacer(),
-                  IconButton(
+                  TextButton.icon(
                     key: const ValueKey('output-clear'),
-                    tooltip: 'Clear Output',
+                    label: const Text('Clear'),
+                    style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                     onPressed: session.output.isEmpty
                         ? null
                         : session.clearOutput,
                     icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-                    visualDensity: VisualDensity.compact,
                   ),
                 ],
               ),
