@@ -511,10 +511,19 @@ class IdeSession {
   // Keep the cursor when Output is cleared or the agent panel is reopened.
   final _reportedAgentEvents = <(String, String, int)>{};
 
-  void logAgentEvent(String session, String messageId, int block, String value) {
-    if (_reportedAgentEvents.add((session, messageId, block))) {
-      log(value, error: true);
+  bool logAgentEvent(
+    String session,
+    String messageId,
+    int block,
+    String value, {
+    bool error = true,
+    bool historical = false,
+  }) {
+    if (!_reportedAgentEvents.add((session, messageId, block)) || historical) {
+      return false;
     }
+    log(value, error: error);
+    return true;
   }
 
   void clearOutput() {

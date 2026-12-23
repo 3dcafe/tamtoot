@@ -603,7 +603,13 @@ class SessionRunner {
             if (groundingRetried) {
               _appendError(
                 session,
-                'No successful file read, edit or write was recorded. This alone does not indicate a permissions error.',
+                session.messages.skip(turnStart).any(
+                  (message) => message.parts.whereType<ToolPart>().any(
+                    (part) => const {'read', 'write', 'edit'}.contains(part.tool),
+                  ),
+                )
+                    ? 'No file operation succeeded. Check the tool results in Output.'
+                    : 'The model never called read, write or edit. No file operation was attempted by those tools.',
               );
               await store.persist(session);
               return;

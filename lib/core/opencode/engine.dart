@@ -4,7 +4,7 @@ import 'config.dart';
 import 'mcp.dart';
 import 'runner.dart';
 import 'session.dart';
-import 'tools.dart' show closeCodeGraph;
+import 'tools.dart' show closeCodeGraph, defaultTools, ToolContext;
 
 export 'runner.dart' show AgentMode;
 
@@ -29,32 +29,40 @@ class OpencodeEngine {
   SessionRunner? _runner;
   final _starting = <String, Object>{};
   final _active = <String, SessionRunner>{};
-  bool? _writeAccessible;
 
-  /// Check whether the project directory is writable.
-  /// Returns true if a small test file can be created and deleted.
-  Future<bool> checkWriteAccess() async {
-    final cached = _writeAccessible;
-    if (cached != null) return cached;
+  /// Exercise the actual agent tools without calling a model or touching user files.
+  Future<String?> checkProjectWrites() async {
+    var stage = 'create temporary folder';
     try {
-      final testDir = Directory(
-        '$projectRoot${Platform.pathSeparator}.tamtoot${Platform.pathSeparator}opencode',
-      );
-      await testDir.create(recursive: true);
-      final testFile = File(
-        '${testDir.path}${Platform.pathSeparator}write_test.tmp',
-      );
-      await testFile.writeAsString('ok');
-      await testFile.delete();
-      _writeAccessible = true;
-    } catch (_) {
-      _writeAccessible = false;
-    }
-    return _writeAccessible!;
-  }
+      final dir = await Directory(projectRoot).createTemp('.tamtoot-check-');
+      final path = '${dir.uri.pathSegments.lastWhere((s) => s.isNotEmpty)}/probe.txt';
+      final file = File.fromUri(dir.uri.resolve('probe.txt'));
+      try {
+        final tools = defaultTools();
+        Future<void> run(String name, Map<String, dynamic> args) async {
+          stage = name;
+          await tools.firstWhere((tool) => tool.name == name).execute(
+            {'path': path, ...args},
+            ToolContext(root: projectRoot, sessionId: 'probe', callId: name),
+          );
+        }
 
-  /// Reset the cached write-access result so the next call re-checks.
-  void resetWriteAccessCache() => _writeAccessible = null;
+        await run('write', {'content': 'привет мир'});
+        await run('edit', {'oldString': 'мир', 'newString': 'Tamtoot'});
+        await run('read', {});
+        if (await file.readAsString() != 'привет Tamtoot') {
+          return 'Unexpected file contents after edit';
+        }
+        stage = 'remove temporary file';
+      } finally {
+        if (await file.exists()) await file.delete();
+        await dir.delete();
+      }
+      return null;
+    } catch (error) {
+      return '$stage: $error';
+    }
+  }
 
   static final _instances = <String, OpencodeEngine>{};
 
@@ -88,8 +96,6 @@ class OpencodeEngine {
   Future<SessionRunner> _resolveRunner() async {
     final existing = _runner;
     if (existing != null) return existing;
-    // Reset write-access cache when resolving runner (fresh state).
-    _writeAccessible = null;
     final runner = SessionRunner(
       enableMcp: true,
       root: projectRoot,
@@ -204,6 +210,4 @@ class OpencodeEngine {
     }
   }
 
-  /// Whether file-write tools are available in this project.
-  bool get isWriteAccessible => _writeAccessible ?? false;
 }

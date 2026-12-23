@@ -89,6 +89,8 @@ class _AgentPanelState extends State<AgentPanel> {
   String? _error;
   String? _modelLabel;
   bool _writeUnavailable = false;
+  bool _checkingFiles = false;
+  final _seenSessions = <String>{};
   List<Map<String, dynamic>> _sessions = const [];
   String? _sessionId;
   List<_ChatEntry> _entries = const [];
@@ -145,6 +147,25 @@ class _AgentPanelState extends State<AgentPanel> {
     }
   }
 
+  Future<void> _checkFiles() async {
+    final api = _api;
+    if (api == null || _checkingFiles) return;
+    setState(() => _checkingFiles = true);
+    try {
+      final issue = await api.checkProjectWrites();
+      if (!mounted || api != _api) return;
+      setState(() => _writeUnavailable = issue != null);
+      widget.session.log(
+        issue == null
+            ? 'Agent file check passed (write, edit, read, delete): ${api.projectRoot}'
+            : 'Agent file check failed in ${api.projectRoot}: $issue',
+        error: issue != null,
+      );
+    } finally {
+      if (mounted) setState(() => _checkingFiles = false);
+    }
+  }
+
   Future<void> _start() async {
     if (_starting) return;
     final path = _projectPath;
@@ -157,15 +178,15 @@ class _AgentPanelState extends State<AgentPanel> {
       _error = null;
     });
     try {
-      _api = OpencodeEngine.forProject(path);
+      final api = OpencodeEngine.forProject(path);
+      _api = api;
+      await _checkFiles();
+      if (!mounted || api != _api) return;
       await _loadSessions();
-      _sessionId ??= await _api!.createSession(title: 'Tamtoot session');
+      if (!mounted || api != _api) return;
+      _sessionId ??= await api.createSession(title: 'Tamtoot session');
       await _refresh();
-      // Check write access once per engine start; this is fast and cached.
-      final writeOk = await _api!.checkWriteAccess();
-      if (mounted) {
-        setState(() => _writeUnavailable = !writeOk);
-      }
+      if (!mounted || api != _api) return;
       // Resolved once per engine start; discovery hits the provider's HTTP
       // API, so it is not part of the 1.5 s poll.
       final providers = await _api!.providers();
@@ -211,7 +232,11 @@ class _AgentPanelState extends State<AgentPanel> {
       if (!mounted || id != _sessionId || api != _api) return;
       // Assistant messages are created when a step starts, before the first
       // token lands; skip them while they are still empty.
+      final state = status[id];
+      final running = state is Map && '${state['type'] ?? state}' != 'idle';
+      final historical = _seenSessions.add(id) && !_busy && !running;
       final entries = <_ChatEntry>[];
+      var refreshFiles = false;
       int? previousReplyMs;
       for (final message in raw) {
         final info = message['info'];
@@ -220,18 +245,42 @@ class _AgentPanelState extends State<AgentPanel> {
         if (entry.blocks.isEmpty && entry.role != 'user') continue;
         entries.add(entry);
         if (info is Map && info['id'] is String) {
-          _logAgentErrors(id, info['id'] as String, entry);
+          if (_logAgentEvents(id, info['id'] as String, entry, historical)) {
+            refreshFiles = true;
+          }
         }
         if (entry.role == 'assistant' && !entry.diagnostic) {
           previousReplyMs = entry.createdMs;
         }
       }
+      if (_busy && !running && _mode == AgentMode.agent) {
+        final lastUser = entries.lastIndexWhere((entry) => entry.role == 'user');
+        final counts = {'read': 0, 'write': 0, 'edit': 0};
+        var failures = 0;
+        for (final entry in entries.skip(lastUser + 1)) {
+          for (final block in entry.blocks) {
+            if (block.kind != 'tool' || !counts.containsKey(block.text)) continue;
+            counts[block.text] = counts[block.text]! + 1;
+            if (block.status == 'error') failures++;
+          }
+        }
+        widget.session.log(
+          'Agent file calls: read=${counts['read']}, write=${counts['write']}, '
+          'edit=${counts['edit']}, failed=$failures',
+        );
+      }
       setState(() {
         _entries = entries;
-        final state = status[id];
-        _busy = state is Map && '${state['type'] ?? state}' != 'idle';
+        _busy = running;
       });
       _scrollToEnd();
+      if (refreshFiles) {
+        try {
+          await widget.session.refreshExplorer();
+        } catch (error) {
+          if (mounted) widget.session.log('Solution refresh failed: $error', error: true);
+        }
+      }
     } catch (_) {
       // Transient poll failures are ignored; the next tick retries.
     }
@@ -394,17 +443,40 @@ class _AgentPanelState extends State<AgentPanel> {
     return result;
   }
 
-  /// Log agent errors and diagnostics to the session Output panel.
-  void _logAgentErrors(String id, String messageId, _ChatEntry entry) {
+  bool _logAgentEvents(
+    String id,
+    String messageId,
+    _ChatEntry entry,
+    bool historical,
+  ) {
+    var changed = false;
     for (final (index, block) in entry.blocks.indexed) {
       final output = block.output;
       if (block.kind == 'tool' && block.status == 'error' && output != null) {
         final display = output.length > 500 ? '${output.substring(0, 500)}…' : output;
-        widget.session.logAgentEvent(id, messageId, index, 'Agent [${block.text}]: $display');
+        widget.session.logAgentEvent(
+          id, messageId, index, 'Agent [${block.text}]: $display',
+          historical: historical,
+        );
+      } else if (block.kind == 'tool' && block.status == 'completed' &&
+          (block.text == 'write' || block.text == 'edit')) {
+        final fresh = widget.session.logAgentEvent(
+          id, messageId, index,
+          'Agent [${block.text}] completed: ${block.detail ?? ''}',
+          error: false, historical: historical,
+        );
+        changed = changed || fresh;
       } else if (entry.diagnostic && block.kind == 'text' && block.text.isNotEmpty) {
-        widget.session.logAgentEvent(id, messageId, index, 'Agent: ${block.text}');
+        final text = block.text.trimLeft();
+        final detail = text.startsWith('{') && text.contains('"arguments"')
+            ? 'Model returned a tool call as text. No action was executed from this text.'
+            : text;
+        widget.session.logAgentEvent(
+          id, messageId, index, 'Agent: $detail', historical: historical,
+        );
       }
     }
+    return changed;
   }
 
   Future<void> _send() async {
@@ -435,6 +507,11 @@ class _AgentPanelState extends State<AgentPanel> {
     });
     _scrollToEnd();
     try {
+      widget.session.log(
+        _mode == AgentMode.chat
+            ? 'Chat mode: file tools disabled. Select Agent to modify files.'
+            : 'Agent request: ${_modelLabel ?? 'default model'}, root: ${api.projectRoot}',
+      );
       await api.promptAsync(id, text, mode: _mode);
       await _loadSessions();
     } on OpencodeException catch (e) {
@@ -608,8 +685,8 @@ class _AgentPanelState extends State<AgentPanel> {
                 icon: const Icon(Icons.copy_all_outlined, size: 18),
               ),
               IconButton(
-                tooltip: 'Restart engine',
-                onPressed: () {
+                tooltip: 'Restart engine and check file access',
+                onPressed: _busy || _starting ? null : () {
                   setState(() {
                     _sessionId = null;
                     _modelLabel = null;
@@ -645,13 +722,15 @@ class _AgentPanelState extends State<AgentPanel> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'File write is unavailable for this project folder. '
-                      'The agent can read files and chat, but cannot create or edit files. '
-                      'Try opening the project from a file manager that exposes the real path.',
+                      'Project file check failed. See Output for details.',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: theme.colorScheme.onErrorContainer,
                       ),
                     ),
+                  ),
+                  TextButton(
+                    onPressed: _checkingFiles || _busy ? null : _checkFiles,
+                    child: const Text('Retry'),
                   ),
                 ],
               ),

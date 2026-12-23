@@ -373,10 +373,7 @@ Tool _write() => Tool(
       context.checkActive();
       await file.writeAsBytes(bytes);
     } on IOException catch (e) {
-      final platformHint = Platform.isAndroid || Platform.isIOS
-          ? ' This often means the project folder was opened via Storage Access Framework (SAF) which does not allow direct file writes. Try opening the project from a file manager that exposes the real path, or use a local project folder.'
-          : '';
-      throw ToolFailure('Cannot write file $path: $e.$platformHint');
+      throw ToolFailure('Cannot write file $path: $e');
     }
     return ToolResult(
       '${existed ? 'Wrote' : 'Created'} file successfully: $path',
@@ -706,10 +703,7 @@ Tool _edit() => Tool(
         ),
       ]);
     } on IOException catch (e) {
-      final platformHint = Platform.isAndroid || Platform.isIOS
-          ? ' This often means the project folder was opened via Storage Access Framework (SAF) which does not allow direct file writes. Try opening the project from a file manager that exposes the real path, or use a local project folder.'
-          : '';
-      throw ToolFailure('Cannot edit file $path: $e.$platformHint');
+      throw ToolFailure('Cannot edit file $path: $e');
     }
     return ToolResult(
       'Edited $path ($replacements replacement${replacements == 1 ? '' : 's'})',
