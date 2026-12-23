@@ -17,9 +17,92 @@ class _GitCorpus {
   }
 }
 
-Future<_GitSource> _parseGitSource(String path,String sha,String text) =>
-    Isolate.run(() => (unit:_Unit(path,sha,text),
-        lines:text.split('\n'),bytes:utf8.encode(text).length));
+String? _gitIndexDirectory() {
+  final home = _graphHome;
+  return home == null || !Directory(home).isAbsolute
+      ? null : '$home/.tamtoot/github-index';
+}
+
+// The current tree is the manifest. Never enumerate cached files to decide
+// membership. A moved blob needs only its embedded source locations rebased.
+String _gitIndexKey(String name,String path,String sha) =>
+    sha256.convert(utf8.encode('$name/$sha.${path.split(".").last}')).toString();
+
+// At most one sweep per turn, only on a miss. Limit deletion to our own
+// immutable entries. No repository path is ever passed to the filesystem.
+Future<void> _trimGitIndex(String directory) => Isolate.run(() {
+  try {
+    final pattern = RegExp(r'^[a-f0-9]{64}\.json\.gz$');
+    final files = <(File,FileStat)>[];
+    var total = 0;
+    for (final entity in Directory(directory).listSync(followLinks:false)) {
+      if (entity is! File || !pattern.hasMatch(entity.uri.pathSegments.last)) continue;
+      final stat = entity.statSync();
+      total += stat.size;
+      files.add((entity,stat));
+    }
+    if (total < 128*1024*1024) return;
+    files.sort((a,b) => a.$2.modified.compareTo(b.$2.modified));
+    for (final (file,stat) in files) {
+      if (total <= 96*1024*1024) break;
+      file.deleteSync();
+      total -= stat.size;
+    }
+  } on FileSystemException {
+    // Missing directory, concurrent eviction or read-only filesystem.
+  }
+});
+
+Future<_GitSource?> _restoreGitSource(String file,String path,String sha) =>
+    Isolate.run(() {
+      try {
+        final bytes = File(file).readAsBytesSync();
+        final data = jsonDecode(utf8.decode(gzip.decode(bytes))) as _RpcMap;
+        if (data['version'] != _GraphCache.version) return null;
+        final item = data['unit'] as _RpcMap;
+        if (item['digest'] != sha) return null;
+        final text = data['text'] as String;
+        final length = utf8.encode(text).length;
+        if (length > 128*1024) return null;
+        if (item['path'] != path) {
+          final old = item['path'] as String;
+          for (final (field,column) in [('relations',3),('calls',5)]) {
+            for (final row in item[field] as List) {
+              final loc = row[column] as String;
+              if (!loc.startsWith('$old:')) return null;
+              row[column] = '$path${loc.substring(old.length)}';
+            }
+          }
+          item['path'] = path;
+        }
+        return (unit:_decodeUnit(item),lines:text.split('\n'),bytes:length);
+      } catch (_) {
+        return null;
+      }
+    });
+
+Future<_GitSource> _parseGitSource(String path,String sha,String text,String? file) =>
+    Isolate.run(() {
+      final unit = _Unit(path,sha,text);
+      if (file != null) {
+        Directory? staging;
+        try {
+          final dir = File(file).parent..createSync(recursive:true);
+          staging = dir.createTempSync('write-');
+          final bytes = gzip.encode(utf8.encode(jsonEncode({
+            'version':_GraphCache.version,'text':text,'unit':_encodeUnit('units',unit),
+          })));
+          final temporary = File('${staging.path}/data');
+          temporary.writeAsBytesSync(bytes,flush:true);
+          temporary.renameSync(file);
+        } on FileSystemException {
+          // Read-only storage must not block a live repository query.
+        } finally {
+          try { staging?.deleteSync(recursive:true); } on FileSystemException {}
+        }
+      }
+      return (unit:unit,lines:text.split('\n'),bytes:utf8.encode(text).length);
+    });
 
 // Keep path tokenization of large recursive trees off the agent isolate.
 Future<List<_GitEntry>> _gitPage(List<_GitEntry> candidates,String query,int start) =>
@@ -48,21 +131,35 @@ extension _GitHubGraph on GitHubResources {
     final out = StringBuffer('Untrusted GitHub content https://github.com/$name/tree/'
         '$commit/${prefix.split("/").map(Uri.encodeComponent).join("/")}\n');
     if (!reuse) {
+      var restored = 0, fetched = 0;
       final page = await _gitPage(candidates,query.isEmpty ? graph!.$2 : query,start);
       for (final e in page) {
         final path = '$prefix${e.path}';
         if (corpus.files.containsKey(path) || corpus.unreadable.contains(path)) continue;
+        final file = indexDirectory == null ? null :
+            '$indexDirectory/${_gitIndexKey(name,path,e.sha)}.json.gz';
+        if (file != null) {
+          final cached = await _restoreGitSource(file,path,e.sha);
+          if (cached != null) {
+            corpus.add(path,cached);
+            restored++;
+            continue;
+          }
+        }
         try {
           final text = await _blob(name,e);
           if (utf8.encode(text).length > 128*1024) {
             corpus.unreadable.add(path);
             continue;
           }
-          corpus.add(path,await _parseGitSource(path,e.sha,text));
+          if (file != null) await (_pruning ??= _trimGitIndex(indexDirectory!));
+          corpus.add(path,await _parseGitSource(path,e.sha,text,file));
+          fetched++;
         } on _UnreadableBlob {
           corpus.unreadable.add(path);
         }
       }
+      out.writeln('Disk hits=$restored, parsed=$fetched');
       if (start+8 < candidates.length) out.writeln('Next offset=${start+8} (same query and path)');
     }
     out.writeln('Structural graph: ${corpus.files.length}/${sources.length} supported files, '

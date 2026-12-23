@@ -57,7 +57,7 @@ Future<List<_GitEntry>> _gitTree(String raw) => Isolate.run(() {
 /// Only user-supplied repository links can be selected. All subsequent
 /// object requests use IDs obtained from that repository's Git tree.
 class GitHubResources {
-  GitHubResources(List<String> links,this._get) {
+  GitHubResources(List<String> links,this._get,{this.indexDirectory}) {
     for (final url in links) {
       try {
         final link = _repoLink(url);
@@ -69,6 +69,8 @@ class GitHubResources {
   }
 
   final Future<String> Function(Uri) _get;
+  final String? indexDirectory;
+  Future<void>? _pruning;
   final _links = <String,_RepoLink>{};
   List<String> get urls => _links.keys.toList();
   final _commits = <(String,String),Future<(String,String)>>{};
@@ -233,7 +235,12 @@ class GitHubResources {
       final start = input['startLine'] ??
           (link.file && path == suggested ? int.tryParse(hint?[1] ?? '') : null) ?? 1;
       if (start is! int || start < 1) throw const ToolFailure('Invalid startLine.');
-      final content = await _blob(name,selected!);
+      final file = selected!;
+      final cached = indexDirectory != null && ['100644','100755'].contains(file.mode) &&
+          file.size <= 128*1024 && _ProjectIndex.extensions.hasMatch(path)
+          ? await _restoreGitSource('$indexDirectory/${_gitIndexKey(name,path,file.sha)}.json.gz',
+              path,file.sha) : null;
+      final content = cached?.lines.join('\n') ?? await _blob(name,file);
       final lines = const LineSplitter().convert(content);
       if (lines.isEmpty) return ToolResult('$source (empty file)');
       if (start > lines.length) throw ToolFailure('File has ${lines.length} lines.');

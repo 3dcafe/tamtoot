@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'project_rename.dart';
 import '../core/ssh/ssh_profiles.dart';
 import '../core/ssh/host_keys/ssh_host_keys.dart';
 import '../platform/ssh_secrets/native_ssh_secrets.dart';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import '../core/commands/commands.dart';
+import '../editor/buffer/text_buffer.dart' show TextPoint;
+import '../core/opencode/tools.dart' show notifyGraphSave, closeCodeGraph;
 import '../core/flutter/flutter_runner.dart';
 import '../core/dotnet/dotnet_runner.dart';
 import '../core/projects/project_detection.dart';
@@ -27,12 +30,111 @@ import '../workspace/explorer/file_indicators.dart';
 
 /// Application orchestration. UI observes events through a Riverpod adapter.
 class IdeSession {
+  RenamePlan? _lastRename;
+  bool _renaming = false;
+  bool get canUndoRename => !_renaming && _lastRename != null;
+  bool get undoRenameHere {
+    final doc = documents.active;
+    return canUndoRename && doc != null && !doc.dirty && !doc.editor.canUndo &&
+        _lastRename!.includes(doc.uri);
+  }
+
+  Future<void> applyRename(RenamePlan plan,{bool undo = false}) async {
+    if (_renaming || (undo && plan != _lastRename)) throw StateError('Rename unavailable.');
+    _renaming = true;
+    try {
+      await plan.write(documents,undo:undo,active:() => !_disposed &&
+          workspaceRoots.any((root) => root.scheme == 'file' && root.toFilePath() == plan.root));
+      _lastRename = undo ? null : plan;
+    } finally {
+      _renaming = false;
+      changed();
+    }
+  }
+
+  Future<void> undoRename() async {
+    final plan = _lastRename;
+    if (plan != null) await applyRename(plan,undo:true);
+  }
+
+  final _back = <(Uri,int,int)>[];
+  final _forward = <(Uri,int,int)>[];
+  bool _jumping = false;
+  bool get canGoBack => _back.isNotEmpty;
+  bool get canGoForward => _forward.isNotEmpty;
+
+  (Uri,int,int)? _position() {
+    final doc = documents.active;
+    final uri = doc?.uri;
+    if (doc == null || uri == null || uri.scheme != 'file' || doc.isMediaPreview) return null;
+    final point = doc.editor.buffer.positionAt(doc.editor.selection.extent);
+    return (uri,point.line,point.column);
+  }
+
+  Future<void> goHistory({required bool forward}) async {
+    final stack = forward ? _forward : _back;
+    if (stack.isEmpty || _jumping) return;
+    final target = stack.last;
+    await _navigate(target,forward:forward);
+  }
+
+  Future<void> jumpToSource(Uri uri,int line,int column,{String? identifier}) =>
+      _navigate((uri,line,column),identifier:identifier);
+
+  Future<void> _navigate((Uri,int,int) target,{bool? forward,String? identifier}) async {
+    if (_jumping) return;
+    final (uri,line,column) = target;
+    final origin = _position();
+    final stack = forward == true ? _forward : _back;
+    _jumping = true;
+    try {
+      if (uri.scheme != 'file' || !workspaceRoots.any((root) => root.scheme == 'file' &&
+          uri.toString().startsWith(Uri.directory(root.toFilePath()).toString()))) {
+        throw StateError('Destination is outside the current workspace');
+      }
+      final existing = documents.documents.where((d) => d.uri == uri).firstOrNull;
+      if (forward == null && existing?.dirty == true) {
+        log('Save the destination file before navigating to it.',error:true);
+        return;
+      }
+      final doc = await documents.open(FileEntry(uri,uri.pathSegments.last));
+      observe(doc);
+      final buffer = doc.editor.buffer;
+      final row = line.clamp(0,buffer.lineCount-1);
+      final text = buffer.getLine(row);
+      var col = column.clamp(0,text.length);
+      if (identifier != null && !text.startsWith(identifier,col)) {
+        final found = text.indexOf(identifier,col);
+        if (found >= 0) col = found;
+      }
+      final destination = (uri,row,col);
+      if (forward != null && stack.isNotEmpty && stack.last == target) stack.removeLast();
+      if (origin != null && origin != destination) {
+        final history = forward == false ? _forward : _back;
+        if (history.isEmpty || history.last != origin) history.add(origin);
+        if (history.length > 100) history.removeAt(0);
+        if (forward == null) _forward.clear();
+      }
+      final offset = buffer.offsetAt(TextPoint(row,col));
+      doc.editor.select(offset,offset);
+      changed(persist:false);
+    } catch (error) {
+      if (forward != null && stack.isNotEmpty && stack.last == target) stack.removeLast();
+      log('Navigation failed: $error',error:true);
+    } finally {
+      _jumping = false;
+    }
+  }
+
   IdeSession({
     required this.store,
     required this.documents,
     required this.git,
   }) {
-    documents.onSaved = markGitFileChanged;
+    documents.onSaved = (uri) {
+      notifyGraphSave(uri);
+      markGitFileChanged(uri);
+    };
   }
   late final sshProfiles = SshProfiles(store, NativeSshSecrets());
   late final sshHostKeys = SshHostKeys(store);
@@ -440,9 +542,13 @@ class IdeSession {
     final previousRoots = workspaceRoots;
     await SecurityScopedRoots.ensureAccess(root);
     for (final previous in previousRoots.where((item) => item != root)) {
+      if (previous.scheme == 'file') closeCodeGraph(previous.toFilePath());
       await SecurityScopedRoots.release(previous);
     }
     workspaceRoot = root;
+    _back.clear();
+    _forward.clear();
+    _lastRename = null;
     launchTargets = [];
     selectedLaunchTarget = null;
     additionalWorkspaceRoots.clear();
@@ -582,7 +688,14 @@ class IdeSession {
 
   Future<void> removeWorkspaceFolder(Uri root) async {
     if (!additionalWorkspaceRoots.remove(root)) return;
+    if (root.scheme == 'file' && _lastRename?.root == root.toFilePath()) _lastRename = null;
+    if (root.scheme == 'file') {
+      final prefix = Uri.directory(root.toFilePath()).toString();
+      _back.removeWhere((p) => p.$1.toString().startsWith(prefix));
+      _forward.removeWhere((p) => p.$1.toString().startsWith(prefix));
+    }
     explorer.removeRoot(root);
+    if (root.scheme == 'file') closeCodeGraph(root.toFilePath());
     await SecurityScopedRoots.release(root);
     log('Removed workspace folder ${root.path}');
     changed();
@@ -880,6 +993,7 @@ class IdeSession {
     await flutter.dispose();
     await dotnet.dispose();
     for (final root in workspaceRoots) {
+      if (root.scheme == 'file') closeCodeGraph(root.toFilePath());
       await SecurityScopedRoots.release(root);
     }
     _disposed = true;

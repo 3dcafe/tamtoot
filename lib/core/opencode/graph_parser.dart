@@ -22,6 +22,7 @@ class _Unit {
   final fields = <String, Map<String, String>>{};
   final parents = <String, String>{};
   final refs = <String, List<int>>{};
+  final columnsByName = <String,List<int>>{};
   final relations = <_Edge>[];
   final calls = <_CallSite>[];
   final declarations = <String,String>{};
@@ -65,7 +66,10 @@ class _Unit {
         }
         continue;
       }
-      if (_id.hasMatch(word)) (refs[word] ??= []).add(line);
+      if (_id.hasMatch(word)) {
+        (refs[word] ??= []).add(line);
+        (columnsByName[word] ??= []).add(match.start-lineStart);
+      }
       if (word == '(' || word == '{') stack.add(words.length);
       if ((word == ')' || word == '}') && stack.isNotEmpty) {
         final open = stack.removeLast();

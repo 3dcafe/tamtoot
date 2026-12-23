@@ -140,6 +140,18 @@ class EditorController {
     notify();
   }
 
+  /// Workspace edits have their own undo boundary. Once the exact original
+  /// text has been restored, local edits can safely be undone again.
+  void Function() captureHistory() {
+    final undo = [..._undo], redo = [..._redo];
+    final previous = selection;
+    return () {
+      _undo..clear()..addAll(undo);
+      _redo..clear()..addAll(redo);
+      select(previous.anchor,previous.extent);
+    };
+  }
+
   /// Synchronize an explicitly restored disk version, including read-only views.
   void reloadFromDisk(String text) {
     _applyEdits([BufferEdit(0, buffer.length, text.replaceAll('\r\n', '\n'))]);

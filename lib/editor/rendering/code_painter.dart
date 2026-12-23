@@ -75,6 +75,8 @@ class CodePainter extends CustomPainter {
       displayLine++
     ) {
       final line = visibleLines[displayLine];
+      // The first row in a repeated pair belongs to the interactive call hint.
+      if (displayLine+1 < visibleLines.length && visibleLines[displayLine+1] == line) continue;
       final y = displayLine * lineHeight - scrollY;
       if (line == current.line) {
         canvas.drawRect(

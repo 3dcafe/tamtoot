@@ -45,6 +45,19 @@ void main() {
   });
   tearDown(() => root.delete(recursive: true));
 
+  test('global settings use app support and retain project overrides',() async {
+    final previous = OpencodeConfig.settingsDirectory;
+    addTearDown(() { OpencodeConfig.settingsDirectory = previous; });
+    final support = Directory('${root.path}/app support');
+    OpencodeConfig.settingsDirectory = () async => support;
+    await config.saveGlobal();
+    expect(await File('${support.path}/.tamtoot/opencode.json').exists(),isTrue);
+    expect((await OpencodeConfig.loadGlobal()).selectedModel,'ollama/test');
+    await OpencodeConfig(selectedModel:'ollama/local').save(root.path);
+    expect((await OpencodeConfig.load(root.path)).selectedModel,'ollama/local');
+    expect((await OpencodeConfig.loadGlobal()).selectedModel,'ollama/test');
+  });
+
   Future<void> run(
     SessionRunner runner,
     String task, {

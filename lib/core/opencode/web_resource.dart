@@ -13,7 +13,7 @@ class WebResources {
     if (_closed) throw const ToolFailure('Request cancelled.');
     attempted = true;
     return _load(uri,github:true);
-  });
+  },indexDirectory:_gitIndexDirectory());
 
   WebResources(String text) {
     for (final match in _pattern.allMatches(text)) {

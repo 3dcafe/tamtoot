@@ -6,6 +6,8 @@ extension _LinkProject on _ProjectIndex {
   void _link() {
     lsp.needsLink = false;
     edges.clear();
+    navigation = null;
+    callTargets.clear();
     incoming.clear();
     outgoing.clear();
     ambiguous.clear();
@@ -21,6 +23,9 @@ extension _LinkProject on _ProjectIndex {
         classes[key] = u;
       }
       for (final name in u.functions) {
+        if (!name.contains('.') && (libs.definitions[name]?.length ?? 0) > 1) {
+          ambiguous.add(name);
+        }
         final key = libs.key(u.path,name);
         functions.add(key);
         final type = u.returns[name];
@@ -50,6 +55,7 @@ extension _LinkProject on _ProjectIndex {
     for (final unit in units.values) {
       final analysis = semantic.resolved[unit.path];
       if (analysis != null) {
+        callTargets.addAll(analysis.targets);
         for (final edge in analysis.edges) {
           _add(edge);
         }
@@ -81,6 +87,7 @@ extension _LinkProject on _ProjectIndex {
           if (destination == null) {
             unresolved++;
           } else {
+            callTargets[(call.location,call.column)] = destination;
             _add((from: key(call.from), to: destination, kind: 'calls',
                 location: '${call.location}:${call.column+1} [LSP]'));
           }
@@ -127,6 +134,7 @@ extension _LinkProject on _ProjectIndex {
           unresolved++;
           continue;
         }
+        callTargets[(call.location,call.column)] = target;
         _add((from: key(call.from), to: target, kind: 'calls', location: call.location));
       }
     }

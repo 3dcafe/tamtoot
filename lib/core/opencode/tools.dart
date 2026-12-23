@@ -18,6 +18,8 @@ import 'package:analyzer/dart/element/type.dart' as types;
 import 'llm.dart';
 
 part 'code_graph.dart';
+part 'graph_navigation.dart';
+part 'graph_rename.dart';
 part 'web_resource.dart';
 part 'github_repository.dart';
 part 'github_graph.dart';

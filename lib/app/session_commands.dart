@@ -319,9 +319,15 @@ void registerSessionCommands(IdeSession s, PresentationActions ui) {
     visible: () => s.git.available,
   );
   add('requests.open', 'HTTP Requests…', (_) => ui.showHttpRequests());
-  add('editor.undo', 'Undo', (_) {
+  add('editor.undoRename', 'Undo Project Rename', (_) => s.undoRename(),
+      enabled: () => s.canUndoRename);
+  add('editor.undo', 'Undo', (_) async {
+    if (s.undoRenameHere) {
+      await s.undoRename();
+      return;
+    }
     s.documents.active!.editor.undo();
-  }, enabled: () => s.documents.active?.editor.canUndo ?? false);
+  }, enabled: () => s.undoRenameHere || (s.documents.active?.editor.canUndo ?? false));
   add('editor.redo', 'Redo', (_) {
     s.documents.active!.editor.redo();
   }, enabled: () => s.documents.active?.editor.canRedo ?? false);

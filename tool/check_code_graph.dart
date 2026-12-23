@@ -47,6 +47,9 @@ Future<void> main() async {
         impact.contains('2: top -> middle'), impact);
     final direct = await inspect('callers', 'solve');
     check(!direct.contains('top -> middle'), direct);
+    final functions = await editorCallers(dir.path,'main.dart');
+    check(functions[0]?.any((c) => c.caller == 'middle' && c.path == 'main.dart' &&
+        c.line == 1 && c.target == 'solve') == true,functions.toString());
     final outbound = await inspect('callees', 'top');
     check(outbound.contains('top -> middle'), outbound);
     try {
@@ -74,6 +77,18 @@ void run() { final editor = Editor(); editor.commit(); }
     check(disk.contains('Editor.commit -> Disk.save') &&
         !disk.contains('Editor.publish'), disk);
     final cloud = await inspect('callers', 'Cloud.save');
+    final methods = await editorCallers(dir.path,'service.dart');
+    final declaration = await editorLocations(dir.path,'service.dart','save',
+        5,'  void commit() { disk.'.length,usages:false);
+    check(declaration.length == 1 && declaration.single.label == 'Disk.save' &&
+        declaration.single.line == 1,declaration.toString());
+    final usages = await editorLocations(dir.path,'service.dart','save',
+        1,'class Disk implements Store { void '.length,usages:true);
+    check(usages.any((r) => r.line == 5 && r.path == 'service.dart') &&
+        !usages.any((r) => r.line == 6 && r.path == 'service.dart'),usages.toString());
+    check(methods[1]?.single.caller == 'Editor.commit' &&
+        methods[1]?.single.line == 5 && methods[2]?.single.caller == 'Editor.publish',
+        methods.toString());
     check(cloud.contains('Editor.publish -> Cloud.save') &&
         !cloud.contains('Editor.commit'), cloud);
     final contract = await inspect('dependents', 'Store.save');

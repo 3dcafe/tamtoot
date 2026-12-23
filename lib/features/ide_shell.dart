@@ -556,6 +556,15 @@ class _IdeShellState extends ConsumerState<IdeShell> {
                     visualDensity: VisualDensity.compact,
                   ),
                   const VerticalDivider(width: 1),
+                  if (session.canGoBack || session.canGoForward)
+                    for (final forward in [false,true])
+                      IconButton(
+                        tooltip:forward ? 'Go forward' : 'Go back',
+                        visualDensity:VisualDensity.compact,
+                        icon:Icon(forward ? Icons.chevron_right : Icons.chevron_left,size:19),
+                        onPressed:(forward ? session.canGoForward : session.canGoBack)
+                            ? () => session.goHistory(forward:forward) : null,
+                      ),
                 ],
                 Expanded(
                   child: ListView(

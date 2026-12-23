@@ -78,7 +78,7 @@ class _DartSemantics {
     try {
       final disk = cache ??= _SemanticCache(index.cache,'dart');
       final libs = _Libraries(index.units,index.package,index.packageAliases);
-      final signature = _fingerprint(['analyzer-13.0.0',config,canonicalRoot,
+      final signature = _fingerprint(['analyzer-13.0.0-symbol-targets',config,canonicalRoot,
         sdk,File('$sdk/version').readAsStringSync(),_duplicateNames(libs,(p)=>p.endsWith('.dart')),
         for (final k in (index.packageAliases.keys.toList()..sort())) [k,index.packageAliases[k]],
       ]);
@@ -198,6 +198,7 @@ class _DartSemantics {
 }
 
 class _SemanticFile {
+  final targets = <(String,int),String>{};
   final references = <String>{};
   final edges = <_Edge>{};
   final details = <({Set<String> names, String text})>[];
@@ -365,8 +366,28 @@ class _SemanticVisitor extends RecursiveAstVisitor<void> {
   }
 
   @override
+  void visitNamedType(ast.NamedType node) {
+    final type = node.type;
+    if (type is types.InterfaceType && type.element.displayName == node.name.lexeme) {
+      final target = key(type.element);
+      if (target != null) {
+        final pos = result.lineInfo.getLocation(node.name.offset);
+        file.targets[('$path:${pos.lineNumber}',pos.columnNumber-1)] = target;
+      }
+    }
+    super.visitNamedType(node);
+  }
+
+  @override
   void visitSimpleIdentifier(ast.SimpleIdentifier node) {
     final element = node.element;
+    if (element is el.ExecutableElement || element is el.InterfaceElement) {
+      final target = key(element);
+      if (target != null) {
+        final pos = result.lineInfo.getLocation(node.offset);
+        file.targets[('$path:${pos.lineNumber}',pos.columnNumber-1)] = target;
+      }
+    }
     if (owner != null && element is el.PropertyAccessorElement) {
       final target = key(element);
       if (target != null && owner != target) {

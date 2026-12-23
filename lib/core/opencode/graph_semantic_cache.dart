@@ -162,6 +162,7 @@ _RowEncoder _semanticEncoder<T extends Object>(_RpcMap Function(T) encode) =>
     };
 
 _RpcMap _encodeDart(_SemanticFile f) => {
+  'targets':[for (final e in f.targets.entries) [e.key.$1,e.key.$2,e.value]],
   'unknown':f.unknown, 'diagnostics':f.diagnostics,
   'references':f.references.toList(),
   'edges':[for (final e in f.edges) [e.from,e.to,e.kind,e.location]],
@@ -170,6 +171,9 @@ _RpcMap _encodeDart(_SemanticFile f) => {
 
 _SemanticFile _decodeDart(_RpcMap data) {
   final f = _SemanticFile();
+  for (final entry in (data['targets'] as List?) ?? const []) {
+    f.targets[(entry[0] as String,entry[1] as int)] = entry[2] as String;
+  }
   f.unknown = data['unknown'] as int;
   f.diagnostics = data['diagnostics'] as int;
   f.references.addAll(List<String>.from(data['references']));

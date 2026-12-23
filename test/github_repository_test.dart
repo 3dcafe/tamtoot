@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import '../lib/core/opencode/tools.dart';
@@ -87,6 +88,57 @@ void main() {
     final next = await remote.execute({...request,'offset':8},context);
     expect(next.content,contains('9/10 supported files'));
     expect(calls.length,11);
+  });
+
+  test('disk index reuses unchanged and moved blobs across revisions',() async {
+    final dir = await Directory.systemTemp.createTemp('remote-index-');
+    addTearDown(() => dir.delete(recursive:true));
+    var changed = false;
+    final replacement = 'e' * 40;
+    final old = 'f' * 40;
+    final fetched = <String>[];
+    Future<String> get(Uri uri) async {
+      if (uri.path.endsWith('/commits')) {
+        return jsonEncode([{'sha':changed ? replacement : commit,
+          'commit':{'tree':{'sha':changed ? folder : tree}}}]);
+      }
+      if (uri.path.contains('/trees/')) {
+        return jsonEncode({'tree':[
+          {'path':changed ? 'new.dart' : 'old.dart','sha':blob,'mode':'100644'},
+          {'path':'store.dart','sha':changed ? replacement : old,'mode':'100644'},
+          if (!changed) {'path':'removed.dart','sha':tree,'mode':'100644'},
+        ]});
+      }
+      final sha = uri.pathSegments.last;
+      fetched.add(sha);
+      final text = sha == blob
+          ? "import 'store.dart';\nclass Editor { void commit(Store s) { s.save(); } }"
+          : sha == tree ? 'class Removed {}'
+          : 'class Store { void save() { ${changed ? "return;" : ""} } }';
+      return jsonEncode({'sha':sha,'encoding':'base64','content':base64.encode(utf8.encode(text))});
+    }
+    Future<String> reopen() async {
+      final remote = GitHubResources([root],get,indexDirectory:dir.path);
+      return (await remote.tool.execute({'url':root,'operation':'graph',
+          'relation':'callers','symbol':'Store.save'},context)).content;
+    }
+    expect(await reopen(),contains('old.dart:2'));
+    expect(fetched.length,3);
+    fetched.clear();
+    expect(await reopen(),contains('Disk hits=3, parsed=0'));
+    expect(fetched,isEmpty);
+    changed = true;
+    final result = await reopen();
+    expect(result,contains('new.dart:2'));
+    expect(result,contains('2/2 supported files'));
+    expect(result,isNot(contains('old.dart')));
+    expect(fetched,[replacement]);
+    fetched.clear();
+    for (final entry in dir.listSync().whereType<File>()) {
+      entry.writeAsStringSync('broken');
+    }
+    expect(await reopen(),contains('Disk hits=0, parsed=2'));
+    expect(fetched.length,2);
   });
 
   test('invalid remote queries do not access the network',() async {

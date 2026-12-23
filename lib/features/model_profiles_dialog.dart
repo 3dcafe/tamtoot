@@ -433,7 +433,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
         ),
         const Divider(height: 32),
         Text(
-          'Saved to your global settings (~/.tamtoot/opencode.json) and '
+          'Saved to your global settings and '
           'applies to every project. A .tamtoot/opencode.json inside a '
           'project overrides it. API keys are stored in the global settings file.',
           style: Theme.of(context).textTheme.bodySmall,

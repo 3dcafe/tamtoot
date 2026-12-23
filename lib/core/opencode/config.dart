@@ -45,14 +45,17 @@ class OpencodeConfig {
 
   /// User-global config, the port of opencode's global
   /// `~/.config/opencode/opencode.json`. The project file overrides it.
-  static File _globalFile() {
-    final home =
-        Platform.environment['HOME'] ??
-        Platform.environment['USERPROFILE'] ??
-        '.';
-    return File(
-      '$home${Platform.pathSeparator}.tamtoot${Platform.pathSeparator}opencode.json',
-    );
+  static Future<Directory> Function()? settingsDirectory;
+
+  static Future<File> _globalFile() async {
+    final resolve = settingsDirectory;
+    final home = resolve == null
+        ? Platform.environment['HOME'] ?? Platform.environment['USERPROFILE']
+        : (await resolve()).path;
+    if (home == null || !Directory(home).isAbsolute) {
+      throw const FileSystemException('No writable settings directory configured');
+    }
+    return _file(home);
   }
 
   static OpencodeConfig? _parse(Map<dynamic, dynamic> data) {
@@ -86,7 +89,7 @@ class OpencodeConfig {
   }
 
   static Future<OpencodeConfig> loadGlobal() async =>
-      await _loadFile(_globalFile()) ?? OpencodeConfig();
+      await _loadFile(await _globalFile()) ?? OpencodeConfig();
 
   static Future<List<String>> discoverCompatibleModels(
     ProviderConfig provider,
@@ -129,7 +132,7 @@ class OpencodeConfig {
   /// project providers replace global ones per key, a project `model` wins.
   /// Ported from opencode's global + project config layering.
   static Future<OpencodeConfig> load(String root) async {
-    final global = await _loadFile(_globalFile());
+    final global = await _loadFile(await _globalFile());
     final project = await _loadFile(_file(root));
     final providers = <String, ProviderConfig>{
       ...?global?.providers,
@@ -146,7 +149,7 @@ class OpencodeConfig {
 
   Future<void> save(String root) => _write(_file(root));
 
-  Future<void> saveGlobal() => _write(_globalFile());
+  Future<void> saveGlobal() async => _write(await _globalFile());
 
   Future<void> _write(File file) async {
     await file.parent.create(recursive: true);

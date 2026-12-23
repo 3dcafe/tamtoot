@@ -34,6 +34,39 @@ Tool codeGraphTool() => Tool(
 );
 
 final _workers = <String, _GraphWorker>{};
+final _graphChanges = StreamController<String>.broadcast();
+Stream<String> get codeGraphChanges => _graphChanges.stream;
+
+typedef EditorCall = ({String caller,String target,String path,int line,int column});
+
+bool supportsCallHints(String path) => _ProjectIndex.extensions.hasMatch(path);
+bool _editorQuery(String op) => op == 'lenses' || op == 'navigate' || op == 'rename';
+
+// Saves also reach the worker on platforms without recursive file watches.
+void notifyGraphSave(Uri uri) {
+  if (uri.scheme != 'file' || !supportsCallHints(uri.path)) return;
+  final path = uri.toFilePath();
+  for (final worker in _workers.values) {
+    final root = Uri.directory(worker.root);
+    if (!uri.toString().startsWith(root.toString())) continue;
+    unawaited(worker._ready.future.then<void>((port) {
+      if (!worker._closed) port.send((0,'saved',path));
+    },onError:(Object _) {}));
+  }
+}
+
+Future<Map<int,List<EditorCall>>> editorCallers(String root,String path) async {
+  root = Directory(root).absolute.path;
+  final worker = _workers.putIfAbsent(root,() => _GraphWorker(root));
+  final raw = await worker.request('lenses',path);
+  if (!raw.startsWith('[')) return {};
+  final result = <int,List<EditorCall>>{};
+  for (final row in jsonDecode(raw) as List) {
+    (result[row[0] as int] ??= []).add((caller:row[1] as String,target:row[2] as String,
+        path:row[3] as String,line:row[4] as int,column:row[5] as int));
+  }
+  return result;
+}
 
 void closeCodeGraph(String projectRoot) {
   _workers.remove(Directory(projectRoot).absolute.path)?.close();
@@ -65,7 +98,10 @@ class _GraphWorker {
       } else if (message is (String,SendPort) && message.$1 == 'reader') {
         _reader = message.$2;
         _routeReads(message.$2);
+      } else if (message == 'graph-changed') {
+        _graphChanges.add(root);
       } else if (message == 'rebuilt') {
+        _graphChanges.add(root);
         _rebuilding = false;
         if (_waitingReads.isNotEmpty) unawaited(_ready.future.then(_routeReads));
         _reader?.send(null);
@@ -79,6 +115,7 @@ class _GraphWorker {
             _restoring = message.$2 != 0;
           } else {
             _background = message.$2 != 0;
+            if (!_background) _graphChanges.add(root);
           }
           _scheduleIdle();
         } else if (message.$1 == 'lsp-start') {
@@ -94,7 +131,7 @@ class _GraphWorker {
       }
     });
     try {
-      final worker = await Isolate.spawn(_serveGraph, (root, _responses.sendPort),
+      final worker = await Isolate.spawn(_serveGraph, (root, _responses.sendPort,_graphHome),
           onExit: _responses.sendPort, onError: _responses.sendPort);
       if (_closed) {
         worker.kill(priority: Isolate.immediate);
@@ -126,7 +163,9 @@ class _GraphWorker {
       return 'Reindex queued. Continue working with project files.';
     }
     final reply = _pending[id] = Completer<String>();
-    if (_rebuilding && _reader == null) {
+    if (_editorQuery(op)) {
+      port.send((id,op,symbol));
+    } else if (_rebuilding && _reader == null) {
       _waitingReads.add((id,op,symbol));
     } else {
       (_reader ?? port).send((id,op,symbol));
@@ -201,19 +240,28 @@ void _serveReadView((_ProjectIndex, SendPort, SendPort) init) {
   ready.send(requests.sendPort);
 }
 
-void _serveGraph((String, SendPort) init) {
-  final (root, output) = init;
+void _serveGraph((String, SendPort,String?) init) {
+  final (root, output,home) = init;
+  _graphHome = home;
   final index = _ProjectIndex(root,output);
   final requests = ReceivePort();
   Timer? debounce;
   final dirty = <String>{};
   var structural = false;
+  var analysisEnabled = false;
+  void scheduleRefresh() {
+    debounce?.cancel();
+    debounce = Timer(const Duration(milliseconds:300),
+        () => requests.sendPort.send((0,'refresh','')));
+  }
   Future<void> refresh({bool force = false}) async {
     debounce?.cancel();
     final batch = structural ? null : {...dirty};
     dirty.clear();
     structural = false;
-    await index.sync(force: force, dirty: batch);
+    final before = index.generation;
+    await index.sync(force: force, dirty: batch,analysis:analysisEnabled);
+    if (before != index.generation && before != 0) output.send('graph-changed');
   }
   try {
     Directory(root).watch(recursive: true).listen((event) {
@@ -227,9 +275,7 @@ void _serveGraph((String, SendPort) init) {
       } else {
         structural = true;
       }
-      debounce?.cancel();
-      debounce = Timer(const Duration(milliseconds: 300),
-          () => requests.sendPort.send((0, 'refresh', '')));
+      scheduleRefresh();
     }, onError: (Object _) => index.watching = false,
        onDone: () => index.watching = false);
     index.watching = true;
@@ -242,8 +288,13 @@ void _serveGraph((String, SendPort) init) {
   requests.listen((message) {
     final request = message as (int,String,String);
     final (id,op,symbol) = request;
+    if (op == 'saved') {
+      dirty.add(symbol);
+      scheduleRefresh();
+      return;
+    }
     if (op == 'close' || op == 'reindex') index.interruptRestore();
-    if (id != 0 && index.restoring) {
+    if (id != 0 && !_editorQuery(op) && index.restoring) {
       output.send((id,index.restoreReport(op,symbol)));
       return;
     }
@@ -251,6 +302,14 @@ void _serveGraph((String, SendPort) init) {
   });
   updates.stream.asyncMap((request) async {
     final (id, op, symbol) = request;
+    // Opening a document alone must never start configured language servers.
+    if (!_editorQuery(op) && op != 'refresh' && op != 'close') analysisEnabled = true;
+    if (op == 'rename') structural = true;
+    if (_editorQuery(op) && index.generation > 0 &&
+        !structural && dirty.isEmpty && index.verification.elapsed < const Duration(seconds:30)) {
+      output.send((id,index.report(op,symbol)));
+      return;
+    }
     if (op == 'close') {
       debounce?.cancel();
       await index.lsp.stop();
@@ -286,7 +345,7 @@ void _serveGraph((String, SendPort) init) {
     }
     var replied = false;
     // Fast warm starts still return the requested result on the first call.
-    final progress = id == 0 ? null : Timer(const Duration(milliseconds:500), () {
+    final progress = id == 0 || _editorQuery(op) ? null : Timer(const Duration(milliseconds:500), () {
       if (!index.restoring) return;
       output.send((id,index.restoreReport(op,symbol)));
       replied = true;
@@ -431,6 +490,8 @@ class _ProjectIndex {
   final stamps = <String, (int, DateTime, DateTime)>{};
   final verification = Stopwatch()..start();
   final edges = <_Edge>[];
+  _NavigationIndex? navigation;
+  final callTargets = <(String,int),String>{};
   final outgoing = <String, List<_Edge>>{};
   final incoming = <String, List<_Edge>>{};
   final ambiguous = <String>{};
@@ -440,7 +501,8 @@ class _ProjectIndex {
   static final extensions = RegExp(r'\.(dart|js|jsx|ts|tsx|cs|java|kt|go|rs|c|cpp|h|swift|php)$');
   static const excluded = {'build','node_modules','target','vendor','dist','Pods'};
 
-  Future<void> sync({bool force = false, Set<String>? dirty}) async {
+  bool _analysisStarted = false;
+  Future<void> sync({bool force = false, Set<String>? dirty,bool analysis = true}) async {
     _partialLinked = false;
     interrupted = false;
     _starting = generation == 0 && !force;
@@ -619,9 +681,10 @@ class _ProjectIndex {
       stamps.remove(path);
       externalPaths.remove(path);
     }
-    final configChanged = semantic.configChanged(root);
-    final lspChanged = lsp.configChanged(root,manifests);
-    if (generation == 0 || force || configChanged || lspChanged || changed > 0 || stale.isNotEmpty ||
+    final configChanged = analysis && semantic.configChanged(root);
+    final lspChanged = analysis && lsp.configChanged(root,manifests);
+    if (generation == 0 || force || (analysis && !_analysisStarted) ||
+        configChanged || lspChanged || changed > 0 || stale.isNotEmpty ||
         mappingChanged || package != currentPackage) {
       package = currentPackage;
       parsed = changed;
@@ -632,10 +695,13 @@ class _ProjectIndex {
         cache.save(units,compact:force);
       }
       try {
-        await Future.wait([
-          semantic.refresh(this, force),
-          lsp.refresh(this,force),
-        ]);
+        if (analysis) {
+          await Future.wait([
+            semantic.refresh(this, force),
+            lsp.refresh(this,force),
+          ]);
+          _analysisStarted = true;
+        }
         this._link();
       } finally {
         _starting = false;
@@ -652,6 +718,33 @@ class _ProjectIndex {
         (table[key.substring(0, key.lastIndexOf('.'))] ??= []).add(edge);
       }
     }
+  }
+
+  String _callHints(String path) {
+    final unit = units[path];
+    if (unit == null) return '[]';
+    final rows = <List<Object>>[];
+    final location = RegExp(r'^(.+?):(\d+)(?::(\d+) \[LSP\])?$');
+    final seen = <(int,String,String,String)>{};
+    for (final d in unit.declarations.entries) {
+      final name = d.value;
+      if (!unit.functions.contains(name)) continue;
+      final line = int.parse(d.key.split(':').first);
+      final key = ambiguous.contains(name.split('.').first) ? '$path::$name' : name;
+      final links = incoming[key];
+      if (links == null) continue;
+      for (final edge in links) {
+        if (edge.kind != 'calls' || edge.to != key) continue;
+        final match = location.firstMatch(edge.location);
+        if (match == null) continue;
+        final caller = match[1]!;
+        if (!units.containsKey(caller) || caller.startsWith('package:') ||
+            !seen.add((line,name,edge.from,edge.location))) continue;
+        rows.add([line,_bare(edge.from),name,caller,int.parse(match[2]!)-1,
+          (int.tryParse(match[3] ?? '') ?? 1)-1]);
+      }
+    }
+    return jsonEncode(rows);
   }
 
   String report(String op, String symbol) {
@@ -683,6 +776,15 @@ class _ProjectIndex {
       });
     }
     if (lsp.needsLink) this._link();
+    if (op == 'lenses') return _callHints(symbol);
+    if (op == 'navigate') return (navigation ??= _NavigationIndex(this)).lookup(symbol);
+    if (op == 'rename') {
+      try {
+        return (navigation ??= _NavigationIndex(this)).rename(symbol);
+      } catch (error) {
+        return error.toString();
+      }
+    }
     final result = StringBuffer(snapshot != null
         ? 'Local $op $symbol · generation $generation\n'
         : 'Local $op $symbol · generation $generation, '
