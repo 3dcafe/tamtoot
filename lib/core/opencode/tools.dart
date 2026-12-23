@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
-import 'dart:typed_data' show Uint8List;
+import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:crypto/crypto.dart' show sha256;
+import 'package:html/parser.dart' as html;
+import 'package:html/dom.dart' as dom;
 import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
 import 'package:analyzer/dart/analysis/results.dart' show ResolvedUnitResult;
 import 'package:analyzer/dart/ast/ast.dart' as ast;
@@ -16,6 +18,9 @@ import 'package:analyzer/dart/element/type.dart' as types;
 import 'llm.dart';
 
 part 'code_graph.dart';
+part 'web_resource.dart';
+part 'github_repository.dart';
+part 'web_markdown.dart';
 part 'graph_parser.dart';
 part 'graph_cache.dart';
 part 'graph_delta.dart';

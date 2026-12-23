@@ -39,6 +39,7 @@ dependencies:
   crypto: ^3.0.7
   path_provider: ^2.1.6
   http: ^1.6.0
+  html: ^0.15.6
   archive: ^4.3.0
   web: ^1.1.1
   flutter_svg: ^2.3.0
