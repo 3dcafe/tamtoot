@@ -635,6 +635,32 @@ class SessionRunner {
                 );
               }
             }
+            // Sanitize arguments: truncate excessively long string values
+            // to prevent garbage from the model from bloating execution.
+            final sanitizedArgs = <String, dynamic>{};
+            for (final entry in call.arguments.entries) {
+              final value = entry.value;
+              if (value is String) {
+                // Detect repeated garbage like "#<glob>#<glob>..."
+                final repeated = RegExp(r'^(.+?)\1{5,}$').firstMatch(value.trim());
+                if (repeated != null) {
+                  final pattern = repeated.group(1)!;
+                  final count = value.length ~/ pattern.length;
+                  if (count > 20) {
+                    throw ToolFailure(
+                      'Tool "$call.name": argument "${entry.key}" contains '
+                      'repeated garbage (${pattern} repeated $count times). '
+                      'Provide a valid value.',
+                    );
+                  }
+                }
+                // Cap string length
+                sanitizedArgs[entry.key] =
+                    value.length > 4096 ? value.substring(0, 4096) : value;
+              } else {
+                sanitizedArgs[entry.key] = value;
+              }
+            }
             final tool = activeTools.firstWhere(
               (tool) => tool.name == call.name,
             );
@@ -662,7 +688,7 @@ class SessionRunner {
               }
             }
             final result = await tool.execute(
-              call.arguments,
+              sanitizedArgs,
               ToolContext(root: root, sessionId: session.id, callId: call.id),
             );
             if (graphQuery != null) {
@@ -692,7 +718,7 @@ class SessionRunner {
                 result.content.isNotEmpty) {
               unchangedCall = (
                 tool: 'shell',
-                input: (call.arguments['command'], call.arguments['workdir']),
+                input: (sanitizedArgs['command'], sanitizedArgs['workdir']),
                 output: result.content,
               );
             }

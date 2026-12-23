@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'config.dart';
 import 'mcp.dart';
 import 'runner.dart';
@@ -25,6 +27,32 @@ class OpencodeEngine {
   final SessionStore _store;
   OpencodeConfig? _config;
   SessionRunner? _runner;
+  bool? _writeAccessible;
+
+  /// Check whether the project directory is writable.
+  /// Returns true if a small test file can be created and deleted.
+  Future<bool> checkWriteAccess() async {
+    final cached = _writeAccessible;
+    if (cached != null) return cached;
+    try {
+      final testDir = Directory(
+        '$projectRoot${Platform.pathSeparator}.tamtoot${Platform.pathSeparator}opencode',
+      );
+      await testDir.create(recursive: true);
+      final testFile = File(
+        '${testDir.path}${Platform.pathSeparator}write_test.tmp',
+      );
+      await testFile.writeAsString('ok');
+      await testFile.delete();
+      _writeAccessible = true;
+    } catch (_) {
+      _writeAccessible = false;
+    }
+    return _writeAccessible!;
+  }
+
+  /// Reset the cached write-access result so the next call re-checks.
+  void resetWriteAccessCache() => _writeAccessible = null;
 
   static final _instances = <String, OpencodeEngine>{};
 
@@ -58,6 +86,8 @@ class OpencodeEngine {
   Future<SessionRunner> _resolveRunner() async {
     final existing = _runner;
     if (existing != null) return existing;
+    // Reset write-access cache when resolving runner (fresh state).
+    _writeAccessible = null;
     final runner = SessionRunner(
       enableMcp: true,
       root: projectRoot,
@@ -161,4 +191,7 @@ class OpencodeEngine {
       probe.close();
     }
   }
+
+  /// Whether file-write tools are available in this project.
+  bool get isWriteAccessible => _writeAccessible ?? false;
 }

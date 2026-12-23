@@ -88,6 +88,7 @@ class _AgentPanelState extends State<AgentPanel> {
   var _starting = false;
   String? _error;
   String? _modelLabel;
+  bool _writeUnavailable = false;
   List<Map<String, dynamic>> _sessions = const [];
   String? _sessionId;
   List<_ChatEntry> _entries = const [];
@@ -160,6 +161,11 @@ class _AgentPanelState extends State<AgentPanel> {
       await _loadSessions();
       _sessionId ??= await _api!.createSession(title: 'Tamtoot session');
       await _refresh();
+      // Check write access once per engine start; this is fast and cached.
+      final writeOk = await _api!.checkWriteAccess();
+      if (mounted) {
+        setState(() => _writeUnavailable = !writeOk);
+      }
       // Resolved once per engine start; discovery hits the provider's HTTP
       // API, so it is not part of the 1.5 s poll.
       final providers = await _api!.providers();
@@ -222,6 +228,8 @@ class _AgentPanelState extends State<AgentPanel> {
         final state = status[id];
         _busy = state is Map && '${state['type'] ?? state}' != 'idle';
       });
+      // Log agent errors to the session Output panel.
+      _logAgentErrors(entries);
       _scrollToEnd();
     } catch (_) {
       // Transient poll failures are ignored; the next tick retries.
@@ -303,12 +311,14 @@ class _AgentPanelState extends State<AgentPanel> {
 
   /// One-line summary of a tool call's input: the meaningful argument
   /// (path, command, pattern) when present, otherwise compact JSON.
+  /// Truncates excessively long values to prevent garbage from bloating the UI.
   String? _summarizeInput(dynamic input) {
     if (input is! Map) return null;
     for (final key in const ['path', 'command', 'pattern', 'workdir']) {
       final value = input[key];
       if (value is String && value.isNotEmpty) {
-        return value.length > 120 ? '${value.substring(0, 120)}…' : value;
+        final truncated = _truncateArgument(value, 120);
+        return truncated;
       }
     }
     final oldString = input['oldString'];
@@ -319,7 +329,126 @@ class _AgentPanelState extends State<AgentPanel> {
           : firstLine;
     }
     final json = jsonEncode(input);
-    return json.length > 120 ? '${json.substring(0, 120)}…' : json;
+    if (json.length > 200) {
+      // Try to format compact JSON for readability, then truncate.
+      final formatted = _compactJsonEncode(input);
+      return formatted.length > 120
+          ? '${formatted.substring(0, 120)}…'
+          : formatted;
+    }
+    return json;
+  }
+
+  /// Truncate a string value, replacing repeated patterns with a notice.
+  String _truncateArgument(String value, int maxLen) {
+    if (value.length <= maxLen) return value;
+    // Detect repeated garbage like "#<glob>#<glob>..."
+    final repeated = RegExp(r'^(.+?)\1{5,}$').firstMatch(value.trim());
+    if (repeated != null) {
+      return '${repeated.group(1)!} (repeated ${value.length ~/ repeated.group(1)!.length} times, truncated)';
+    }
+    // Detect very long strings with high character repetition
+    final firstChunk = value.substring(0, maxLen);
+    final lastChar = value.length > maxLen ? '…' : '';
+    return '$firstChunk$lastChar';
+  }
+
+  /// Format tool output for readability: format JSON, truncate garbage.
+  String _formatOutput(_Block block) {
+    final raw = block.output!;
+    // Truncate excessively long outputs (model generated garbage)
+    if (raw.length > 10000) {
+      final truncated = raw.substring(0, 10000);
+      return '$truncated\n\n[Output truncated: ${raw.length} chars total. Only first 10000 shown.]';
+    }
+    // Try to parse and re-format JSON for readability
+    try {
+      final parsed = jsonDecode(raw);
+      if (parsed is Map || parsed is List) {
+        // It's JSON - format it nicely
+        final formatted = const JsonEncoder.withIndent('  ').convert(parsed);
+        return formatted;
+      }
+    } catch (_) {
+      // Not JSON, use as-is
+    }
+    // Check for repeated garbage patterns in non-JSON output
+    final repeated = RegExp(r'^(.+?)\1{10,}$').firstMatch(raw.trim());
+    if (repeated != null) {
+      final pattern = repeated.group(1)!;
+      final count = raw.length ~/ pattern.length;
+      return '${pattern} (repeated ~$count times — model output corruption, truncated)';
+    }
+    return raw;
+  }
+
+  /// Encode a Map as compact but readable JSON (2-space indent).
+  String _compactJsonEncode(Map<String, dynamic> json) {
+    try {
+      final encoder = const JsonEncoder.withIndent('  ');
+      // Limit depth: only encode top-level and one level deep to avoid huge output.
+      final shallow = <String, dynamic>{};
+      for (final entry in json.entries) {
+        final value = entry.value;
+        if (value is String && value.length > 200) {
+          shallow[entry.key] = '${value.substring(0, 200)}…';
+        } else if (value is Map) {
+          shallow[entry.key] = _flattenMap(value as Map<String, dynamic>);
+        } else {
+          shallow[entry.key] = value;
+        }
+      }
+      return encoder.convert(shallow);
+    } catch (_) {
+      return jsonEncode(json);
+    }
+  }
+
+  /// Flatten a nested map to string values for display.
+  Map<String, dynamic> _flattenMap(Map<String, dynamic> map) {
+    final result = <String, dynamic>{};
+    for (final entry in map.entries) {
+      final value = entry.value;
+      if (value is String) {
+        result[entry.key] = value.length > 200
+            ? '${value.substring(0, 200)}…'
+            : value;
+      } else if (value is Map) {
+        result[entry.key] = '…(${value.length} items)';
+      } else {
+        result[entry.key] = value;
+      }
+    }
+    return result;
+  }
+
+  /// Log agent errors and diagnostics to the session Output panel.
+  void _logAgentErrors(List<_ChatEntry> entries) {
+    final session = widget.session;
+    // Find tool errors and log them to the Output panel.
+    for (final entry in entries) {
+      for (final block in entry.blocks) {
+        if (block.kind == 'tool' && block.status == 'error' && block.output != null) {
+          final toolName = block.text;
+          final errorMsg = block.output!;
+          // Truncate very long error messages
+          final displayMsg = errorMsg.length > 500
+              ? '${errorMsg.substring(0, 500)}…'
+              : errorMsg;
+          session.log('Agent [$toolName]: $displayMsg', error: true);
+        }
+      }
+    }
+    // Log diagnostic messages (agent warnings)
+    for (final entry in entries) {
+      if (entry.diagnostic) {
+        for (final block in entry.blocks) {
+          if (block.kind == 'text' && block.text.isNotEmpty) {
+            session.log('Agent: ${block.text}', error: true);
+          }
+        }
+      }
+    }
   }
 
   Future<void> _send() async {
@@ -541,6 +670,38 @@ class _AgentPanelState extends State<AgentPanel> {
           ),
         ),
         const Divider(height: 1),
+        if (_writeUnavailable && !_starting)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.warningContainer ??
+                    theme.colorScheme.errorContainer,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.warning_amber_rounded,
+                    size: 16,
+                    color: theme.colorScheme.warning ?? theme.colorScheme.error,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'File write is unavailable for this project folder. '
+                      'The agent can read files and chat, but cannot create or edit files. '
+                      'Try opening the project from a file manager that exposes the real path.',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.warning ?? theme.colorScheme.error,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         Expanded(
           child: _error != null
               ? _ErrorView(message: _error!, busy: _starting, onRetry: _start)
@@ -815,7 +976,7 @@ class _ToolBlock extends StatelessWidget {
               constraints: const BoxConstraints(maxHeight: 220),
               child: SingleChildScrollView(
                 child: SelectableText(
-                  block.output!,
+                  _formatOutput(block),
                   style: theme.textTheme.bodySmall?.copyWith(
                     fontFamily: 'monospace',
                     fontSize: 11,

@@ -352,8 +352,15 @@ Tool _write() => Tool(
         );
       }
     }
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(bytes);
+    try {
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(bytes);
+    } on IOException catch (e) {
+      final platformHint = Platform.isAndroid || Platform.isIOS
+          ? ' This often means the project folder was opened via Storage Access Framework (SAF) which does not allow direct file writes. Try opening the project from a file manager that exposes the real path, or use a local project folder.'
+          : '';
+      throw ToolFailure('Cannot write file $path: $e.$platformHint');
+    }
     return ToolResult(
       '${existed ? 'Wrote' : 'Created'} file successfully: $path',
     );
@@ -673,12 +680,19 @@ Tool _edit() => Tool(
                 'explicitly in oldString or newString.',
       );
     }
-    await file.writeAsBytes([
-      if (hasBom || replaced.startsWith('\u{FEFF}')) ...[0xef, 0xbb, 0xbf],
-      ...utf8.encode(
-        replaced.startsWith('\u{FEFF}') ? replaced.substring(1) : replaced,
-      ),
-    ]);
+    try {
+      await file.writeAsBytes([
+        if (hasBom || replaced.startsWith('\u{FEFF}')) ...[0xef, 0xbb, 0xbf],
+        ...utf8.encode(
+          replaced.startsWith('\u{FEFF}') ? replaced.substring(1) : replaced,
+        ),
+      ]);
+    } on IOException catch (e) {
+      final platformHint = Platform.isAndroid || Platform.isIOS
+          ? ' This often means the project folder was opened via Storage Access Framework (SAF) which does not allow direct file writes. Try opening the project from a file manager that exposes the real path, or use a local project folder.'
+          : '';
+      throw ToolFailure('Cannot edit file $path: $e.$platformHint');
+    }
     return ToolResult(
       'Edited $path ($replacements replacement${replacements == 1 ? '' : 's'})',
       metadata: {'replacements': replacements},
