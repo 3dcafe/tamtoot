@@ -8,6 +8,7 @@ import 'package:tamtoot/core/opencode/llm.dart';
 import 'package:tamtoot/core/opencode/message.dart';
 import 'package:tamtoot/core/opencode/runner.dart';
 import 'package:tamtoot/core/opencode/session.dart';
+import 'package:tamtoot/core/opencode/tools.dart';
 
 class ScriptClient extends LlmClient {
   ScriptClient(this.respond, {this.failFirstStream});
@@ -701,6 +702,157 @@ void main() {
       );
     },
   );
+
+  test('partial status redirects implementation to source before editing', () async {
+    await File('${root.path}/editor.dart').writeAsString('class Editor {}');
+    final tools = defaultTools()
+      ..removeWhere((tool) => tool.name == 'code_graph')
+      ..add(
+        Tool(
+          name: 'code_graph',
+          description: 'Graph',
+          parameters: {},
+          execute: (_, _) async => ToolResult('Partial scan.\nBackground idle.'),
+        ),
+      );
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final step = client.requests.length;
+      final names = request.tools.map((tool) => tool.name);
+      if (step == 2) {
+        expect(names, isNot(contains('code_graph')));
+        expect(names, containsAll(['glob', 'grep', 'read']));
+        expect(request.messages.last.text, contains('Do not wait'));
+      }
+      if (step == 3) expect(names, contains('code_graph'));
+      if (step >= 4) return [LlmTextDelta('Готово'), LlmFinish('stop')];
+      return [
+        LlmToolCallEvent(
+          LlmToolCall(
+            id: 'step-$step',
+            name: ['code_graph', 'read', 'write'][step - 1],
+            arguments: switch (step) {
+              1 => {'operation': 'status'},
+              2 => {'path': 'editor.dart'},
+              _ => {'path': 'calls.dart', 'content': 'class Calls {}'},
+            },
+          ),
+        ),
+        LlmFinish('tool-calls'),
+      ];
+    });
+    await run(
+      SessionRunner(
+        root: root.path,
+        config: config,
+        store: store,
+        client: client,
+        tools: tools,
+      ),
+      'Можешь начать писать модуль вызовов?',
+    );
+    expect(client.requests, hasLength(4));
+    expect(await File('${root.path}/calls.dart').exists(), isTrue);
+  });
+
+  test('duplicate graph query pauses graph until a real file read', () async {
+    await File('${root.path}/editor.dart').writeAsString('class Editor {}');
+    var queries = 0;
+    final tools = defaultTools()
+      ..removeWhere((tool) => tool.name == 'code_graph')
+      ..add(
+        Tool(
+          name: 'code_graph',
+          description: 'Graph',
+          parameters: {},
+          execute: (_, _) async {
+            queries++;
+            return ToolResult('Partial index');
+          },
+        ),
+      );
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final step = client.requests.length;
+      final names = request.tools.map((tool) => tool.name);
+      if (step == 3) {
+        expect(names, isNot(contains('code_graph')));
+        expect(request.messages.last.text, contains('Do not wait'));
+      }
+      if (step == 4) {
+        expect(names, contains('code_graph'));
+        return [LlmTextDelta('Found Editor'), LlmFinish('stop')];
+      }
+      return [
+        LlmToolCallEvent(
+          LlmToolCall(
+            id: 'query-$step',
+            name: step == 3 ? 'read' : 'code_graph',
+            arguments: switch (step) {
+              1 => {'operation': 'query', 'symbol': 'function'},
+              2 => {'symbol': 'function', 'operation': 'query'},
+              _ => {'path': 'editor.dart'},
+            },
+          ),
+        ),
+        LlmFinish('tool-calls'),
+      ];
+    });
+    await run(
+      SessionRunner(
+        root: root.path,
+        config: config,
+        store: store,
+        client: client,
+        tools: tools,
+      ),
+      'Найди файл редактора',
+    );
+    expect(queries, 1);
+    expect(client.requests, hasLength(4));
+  });
+
+  for (final repeat in [false, true]) {
+    test('implementation refocuses after read-only stop or repeat=$repeat', () async {
+      const task = 'Можешь начать писать модуль вызовов?';
+      await File('${root.path}/editor.dart').writeAsString('class Editor {}');
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final step = client.requests.length;
+        if (step == 2 && !repeat) {
+          return [LlmTextDelta('Что ещё прочитать?'), LlmFinish('stop')];
+        }
+        if (step == 3) {
+          expect(request.messages.last.text, contains(task));
+          expect(request.messages.last.text, contains('Reuse previous reads'));
+        }
+        if (step > 3) return [LlmTextDelta('Готово'), LlmFinish('stop')];
+        return [
+          LlmToolCallEvent(
+            LlmToolCall(
+              id: 'tool-$step',
+              name: step == 3 ? 'write' : 'read',
+              arguments: step == 3
+                  ? {'path': 'calls.dart', 'content': 'class Calls {}'}
+                  : {'path': 'editor.dart'},
+            ),
+          ),
+          LlmFinish('tool-calls'),
+        ];
+      });
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          client: client,
+        ),
+        task,
+      );
+      expect(client.requests, hasLength(4));
+      expect(await File('${root.path}/calls.dart').exists(), isTrue);
+    });
+  }
 
   test('deleted session cannot be resurrected by late persistence', () async {
     final pending = store.persist(session);

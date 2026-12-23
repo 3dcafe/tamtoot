@@ -12,8 +12,8 @@ Tool codeGraphTool() => Tool(
       'impact follows incoming edges twice. types shows Dart Analyzer and LSP types '
       'and resolved calls for a symbol. status shows index coverage, '
       'metrics shows cache timings and thresholds, reindex schedules a background rebuild. '
-      'On a restoring or partial startup response, retry when metrics.restore is idle. '
-      'During rebuild, reads use the previous generation. Poll status for completion. '
+      'Partial coverage can persist. Use grep and read for missing links. '
+      'During rebuild, reads use the previous generation. Do not wait or poll. '
       'Verify inferred links before edits.',
   parameters: _object({
     'symbol': {'type': 'string', 'description': 'Name or Class.method, except for status/metrics/reindex'},
@@ -120,10 +120,10 @@ class _GraphWorker {
     final port = await _ready.future;
     if (_closed) throw const ToolFailure('Index closed');
     if (op == 'reindex') {
-      if (_rebuilding) return 'Reindex already running. Poll status for completion.';
+      if (_rebuilding) return 'Reindex already running. Continue working with project files.';
       _rebuilding = true;
       port.send((0,op,symbol));
-      return 'Reindex queued. Poll status for completion and metrics for disk writes.';
+      return 'Reindex queued. Continue working with project files.';
     }
     final reply = _pending[id] = Completer<String>();
     if (_rebuilding && _reader == null) {

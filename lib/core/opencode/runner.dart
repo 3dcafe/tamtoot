@@ -91,7 +91,7 @@ Act on the latest user request. Follow harness <system-reminder> instructions.
 $shell$graph$web
 When the task requires inspecting or changing the project, issue a real tool call in your first response. Do not end the response with a plan, a promise, or a command for the user to run. For a question that needs no project access, answer directly.
 
-Read a named file first. If you need to locate a file or symbol, use glob or grep. Use edit for a targeted change, write for a new file, and shell for project checks. Use only registered tools. For a small fix, go straight from inspection to edit and verification. Use update_plan only when separate steps need tracking.
+Use graph symbol queries only for concrete identifiers found in the project. For a feature request, locate its integration point with glob or grep first. Read a named file first if specified. If you need to locate a file or symbol, use glob or grep. Use edit for a targeted change, write for a new file, and shell for project checks. Use only registered tools. For a small fix, go straight from inspection to edit and verification. Use update_plan only when separate steps need tracking.
 
 After each result, take the next action that makes progress. Reuse unchanged results. If a check fails, inspect the implicated code and fix the cause before repeating the check. Stay within scope and preserve unrelated changes.
 
@@ -212,6 +212,26 @@ class SessionRunner {
     final userMessage = session.messages.last;
     final turnTimer = Stopwatch()..start();
     var groundingRetried = false;
+    final implementation = mode == AgentMode.agent &&
+        activeTools.any((tool) => tool.name == 'edit' || tool.name == 'write') &&
+        RegExp(
+          r'начать писать|напиши|добавь|реализуй|доработай|исправь|implement\b|create\b',
+          caseSensitive: false,
+        ).hasMatch(requestText);
+    var reminded = false;
+    var changed = false;
+    var repeatedRead = false;
+    void refocus() {
+      reminded = true;
+      _appendSyntheticUser(
+        session,
+        '<system-reminder>Original request: $task\n'
+        'Reuse previous reads. Locate the relevant integration point with a '
+        'targeted search if necessary. If changes are requested and safe, '
+        'use edit or write and verify. Respect read-only constraints. '
+        'If blocked or already satisfied, explain why.</system-reminder>',
+      );
+    }
     final repositoryTask = RegExp(
       r"проект|репозитор|файл|код|программ|модул|доработай|исправь|"
       r"project|repository|codebase|readme|\b[\w-]+\.(?:cs|php|dart|js|ts|py|rs|go|java|cpp)\b",
@@ -237,6 +257,8 @@ class SessionRunner {
       ({String tool, Object input, String? output})? previousUnchangedCall;
       var unchangedCalls = 0;
       var recoveredFromToolLoop = false;
+      final graphQueries = <(String, String)>{};
+      Tool? pausedGraph;
       final reads = <String, int>{};
       var lengthStreak = 0;
       var streamContinuations = 0;
@@ -514,14 +536,14 @@ class SessionRunner {
               !maxStepsEntered &&
               !accessedFile &&
               (!web.attempted || localChange) &&
-              (repositoryTask || refusesAccess)) {
+              (repositoryTask || implementation || refusesAccess)) {
             // A fluent answer is not evidence of repository access. A single
             // recovery turn must use the same native tool execution pipeline.
             assistant.diagnostic = true;
             if (groundingRetried) {
               _appendError(
                 session,
-                'The model did not establish access to a project file.',
+                'No successful file read, edit or write was recorded. This alone does not indicate a permissions error.',
               );
               await store.persist(session);
               return;
@@ -529,12 +551,20 @@ class SessionRunner {
             groundingRetried = true;
             _appendSyntheticUser(
               session,
+              'Original request: $task\n'
               'Your next response must contain a native project tool call for the latest request. '
               'Read the named file directly, or use glob or grep to find it first. '
               'For a project overview, start with README.md. '
               'If implementation is requested, edit or create the required files '
               'with tools and verify them before claiming completion.',
             );
+            await store.persist(session);
+            continue;
+          }
+          if (implementation && accessedFile && !changed &&
+              !reminded && !maxStepsEntered) {
+            assistant.diagnostic = true;
+            refocus();
             await store.persist(session);
             continue;
           }
@@ -582,6 +612,29 @@ class SessionRunner {
             if (maxStepsEntered) {
               throw const ToolFailure('Action budget reached.');
             }
+            (String, String)? graphQuery;
+            var inspectSource = false;
+            if (call.name == 'code_graph' &&
+                activeTools.any((tool) => tool.name == 'read')) {
+              final operation = '${call.arguments['operation'] ?? 'query'}';
+              final metadata = const {'status', 'metrics', 'reindex'}.contains(operation);
+              graphQuery = (
+                operation,
+                metadata ? '' : '${call.arguments['symbol'] ?? ''}',
+              );
+              inspectSource = implementation && metadata && !changed;
+              if (pausedGraph != null || graphQueries.contains(graphQuery)) {
+                pausedGraph ??= activeTools.firstWhere(
+                  (tool) => tool.name == 'code_graph',
+                );
+                activeTools.remove(pausedGraph);
+                throw const ToolFailure(
+                  'Repeated graph query. Do not wait for indexing. Use glob '
+                  'or grep to locate relevant project files, then read one '
+                  'to resume graph searches.',
+                );
+              }
+            }
             final tool = activeTools.firstWhere(
               (tool) => tool.name == call.name,
             );
@@ -601,6 +654,7 @@ class SessionRunner {
               final key =
                   '$path|${call.arguments['offset'] ?? 1}|${call.arguments['limit'] ?? 2000}|$version';
               final count = reads.update(key, (n) => n + 1, ifAbsent: () => 1);
+              if (count == 2) repeatedRead = true;
               if (count > 2) {
                 throw const ToolFailure(
                   'This unchanged range was already read twice. Use existing results, change the file, or finish.',
@@ -611,6 +665,24 @@ class SessionRunner {
               call.arguments,
               ToolContext(root: root, sessionId: session.id, callId: call.id),
             );
+            if (graphQuery != null) {
+              if (graphQuery.$1 == 'reindex') graphQueries.clear();
+              graphQueries.add(graphQuery);
+            }
+            if (inspectSource) {
+              pausedGraph = tool;
+              activeTools.remove(tool);
+            }
+            if (call.name == 'edit' || call.name == 'write') changed = true;
+            if ((call.name == 'read' && result.content.startsWith('Read file ')) ||
+                call.name == 'edit' ||
+                call.name == 'write') {
+              graphQueries.clear();
+              if (pausedGraph != null) {
+                activeTools.add(pausedGraph);
+                pausedGraph = null;
+              }
+            }
             final unchangedPath = result.metadata['unchangedWritePath'];
             if (unchangedPath is String) {
               unchangedCall = (tool: 'write', input: unchangedPath, output: null);
@@ -627,7 +699,11 @@ class SessionRunner {
             toolErrors = 0;
             part.state
               ..status = 'completed'
-              ..output = result.content.length > 24000
+              ..output = inspectSource
+                  ? 'Partial coverage does not block implementation. Use glob '
+                      'or grep now, then read a relevant source file. Do not '
+                      'wait for indexing.\n${result.content.split('\n').first}'
+                  : result.content.length > 24000
                   ? '${result.content.substring(0, 24000)}\n[Truncated: request a smaller range]'
                   : result.content;
           } on StateError {
@@ -661,6 +737,11 @@ class SessionRunner {
             await store.persist(session);
             return;
           }
+        }
+        if (implementation && repeatedRead && !changed &&
+            !reminded && !maxStepsEntered) {
+          refocus();
+          await store.persist(session);
         }
         if (unchangedCalls >= 3 && !maxStepsEntered) {
           final loop = previousUnchangedCall?.tool == 'shell'

@@ -159,6 +159,12 @@ void inspectInvoice(Object input, dynamic opaque) {
     }
     final lib = await Directory('${dir.path}/lib').create();
     await File('${dir.path}/pubspec.yaml').writeAsString('name: demo\n');
+    final packageConfig = File('${dir.path}/.dart_tool/package_config.json');
+    await packageConfig.parent.create();
+    await packageConfig.writeAsString(
+      '{"configVersion":2,"packages":[{"name":"demo","rootUri":"../",'
+      '"packageUri":"lib/","languageVersion":"3.12"}]}',
+    );
     for (final name in ['a', 'b']) {
       await File('${lib.path}/$name.dart').writeAsString('class Store { void save() {} }');
     }
