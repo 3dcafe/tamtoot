@@ -705,6 +705,10 @@ class _ProjectIndex {
           'Duplicate types: ${ambiguous.take(20).join(", ")}');
       return result.toString();
     }
+    return _relationsReport(op,symbol,result);
+  }
+
+  String _relationsReport(String op,String symbol,StringBuffer result) {
     final refs = <String>{};
     final tests = <String>{};
     void addRef(String location) {

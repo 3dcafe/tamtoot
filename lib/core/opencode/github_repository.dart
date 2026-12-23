@@ -3,6 +3,10 @@ part of 'tools.dart';
 typedef _RepoLink = ({String name,String ref,String path,bool file});
 typedef _GitEntry = ({String path,String sha,String mode,int size});
 
+class _UnreadableBlob extends ToolFailure {
+  const _UnreadableBlob(super.message);
+}
+
 bool _validRepoPath(String path) => path.length <= 2048 &&
     !RegExp(r'[\x00-\x1f\\\x7f]').hasMatch(path) &&
     path.split('/').every((s) => s.isNotEmpty && s != '.' && s != '..');
@@ -70,17 +74,23 @@ class GitHubResources {
   final _commits = <(String,String),Future<(String,String)>>{};
   final _trees = <(String,String,bool),Future<List<_GitEntry>>>{};
   final _files = <(String,String),Future<String>>{};
+  final _graphs = <(String,String,String),_GitCorpus>{};
 
   Tool get tool => Tool(
     name:'github_repo',
     description:'Inspect a public GitHub repository. Use the exact user URL. '
         'list shows immediate children, search matches file paths recursively, '
         'read returns numbered UTF-8 source. Paths are repo-relative. '
+        'semantic ranks code by query, concepts and linked symbols, 8 files per page. '
+        'graph uses symbol (Class.method) and relation on the same directory index '
+        '(last 32 files). Omit offset to reuse it. Keep path and query for paging. '
         'Use path="" for root. For a branch containing / specify ref explicitly. '
         'offset counts entries from zero. startLine counts source lines from one.',
     parameters:_object({
       'url':{'type':'string','enum':urls},
-      'operation':{'type':'string','enum':['list','search','read']},
+      'operation':{'type':'string','enum':['list','search','read','semantic','graph']},
+      'symbol':{'type':'string','maxLength':160},
+      'relation':{'type':'string','enum':_gitRelations},
       'path':{'type':'string'},
       'ref':{'type':'string'},
       'query':{'type':'string','maxLength':160},
@@ -141,12 +151,12 @@ class GitHubResources {
         }
         final bytes = base64.decode((data['content'] as String).replaceAll(RegExp(r'\s+'),''));
         if (bytes.length > 1024*1024 || bytes.contains(0)) {
-          throw const ToolFailure('Binary or oversized file.');
+          throw const _UnreadableBlob('Binary or oversized file.');
         }
         try {
           return utf8.decode(bytes);
         } on FormatException {
-          throw const ToolFailure('Only UTF-8 source files are supported.');
+          throw const _UnreadableBlob('Only UTF-8 source files are supported.');
         }
     });
   }
@@ -156,8 +166,15 @@ class GitHubResources {
     final op = input['operation'];
     final offset = input['offset'] ?? 0;
     final query = input['query'] ?? '';
-    if (link == null || !['list','search','read'].contains(op) ||
-        query is! String || query.length > 160 || (op == 'search' && query.trim().isEmpty) ||
+    final symbol = input['symbol'] ?? '';
+    final relation = input['relation'] ?? 'impact';
+    if (op == 'graph' && (symbol is! String || symbol.trim().isEmpty ||
+        symbol.length > 160 || !_gitRelations.contains(relation))) {
+      throw const ToolFailure('Graph requires a symbol and a valid relation.');
+    }
+    if (link == null || !['list','search','read','semantic','graph'].contains(op) ||
+        query is! String || query.length > 160 ||
+        (['search','semantic'].contains(op) && query.trim().isEmpty) ||
         offset is! int || offset < 0) {
       throw const ToolFailure('Choose a supplied repository URL and valid operation. Search requires query.');
     }
@@ -233,10 +250,15 @@ class GitHubResources {
       return ToolResult(out.toString());
     }
     if (selected != null && selected.mode != '040000') {
-      throw const ToolFailure('Use a directory for list/search.');
+      throw const ToolFailure('Select a directory or use read for a file.');
     }
-    final entries = await _tree(name,sha,op == 'search');
+    final entries = await _tree(name,sha,op != 'list');
     final prefix = path.isEmpty ? '' : '$path/';
+    if (op == 'semantic' || op == 'graph') {
+      return _inspectCode(name,commit,prefix,entries,query,
+          input.containsKey('offset') ? offset : null,
+          op == 'graph' ? (relation as String,(symbol as String).trim()) : null);
+    }
     final terms = query.toLowerCase().trim().split(RegExp(r'\s+'));
     final out = StringBuffer('$warning $source\n');
     var hits = 0, shown = 0;

@@ -69,7 +69,9 @@ String _systemPrompt(List<Tool> tools, String root) {
   }
   final web = tools.any((tool) => tool.name == 'web_fetch')
       ? 'Use web_fetch for web pages. When github_repo is available, prefer it for '
-        'GitHub repositories. List the root, search paths and read relevant source files '
+        'GitHub repositories. Use semantic with query for source content, graph with '
+        'symbol and relation for remote links in the same path. Keep code_graph local. '
+        'Report partial coverage, narrow path or continue with offset. Read relevant files '
         'before making claims. Cite the returned commit permalinks. '
         'For long documentation, use outline first and query with relevant heading keywords. '
         'Reuse the same URL and query with offset to continue. '

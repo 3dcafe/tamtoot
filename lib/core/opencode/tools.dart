@@ -20,6 +20,7 @@ import 'llm.dart';
 part 'code_graph.dart';
 part 'web_resource.dart';
 part 'github_repository.dart';
+part 'github_graph.dart';
 part 'web_markdown.dart';
 part 'graph_parser.dart';
 part 'graph_cache.dart';

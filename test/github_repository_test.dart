@@ -47,6 +47,59 @@ void main() {
         throwsA(isA<ToolFailure>()));
   });
 
+  test('concept search links a caller and graph reuses the same commit',() async {
+    final files = {
+      'store.dart': 'class Store {\n  void save() {}\n}',
+      'editor.dart': "import 'store.dart';\nclass Editor {\n"
+          "  void commit(Store store) {\n    store.save();\n  }\n}",
+      for (var i = 0; i < 7; i++) 'item$i.dart':'class Item$i {}',
+    };
+    final paths = files.keys.toList();
+    String id(int i) => (i+1).toString().padLeft(40,'0');
+    final remote = GitHubResources([root],(uri) async {
+      calls.add(uri);
+      if (uri.path.endsWith('/commits')) {
+        return jsonEncode([{'sha':commit,'commit':{'tree':{'sha':tree}}}]);
+      }
+      if (uri.path.endsWith('/trees/$tree')) {
+        return jsonEncode({'tree':[
+          for (var i = 0; i < paths.length; i++)
+            {'path':paths[i],'sha':id(i),'mode':'100644','size':files[paths[i]]!.length},
+          {'path':'big.dart','sha':blob,'mode':'100644','size':200000},
+          {'path':'link.dart','sha':blob,'mode':'120000'},
+        ]});
+      }
+      final sha = uri.pathSegments.last;
+      final code = files[paths[int.parse(sha)-1]]!;
+      return jsonEncode({'sha':sha,'encoding':'base64','content':base64.encode(utf8.encode(code))});
+    }).tool;
+    final request = {'url':root,'operation':'semantic','query':'сохранение данных'};
+    final hits = await remote.execute(request,context);
+    expect(hits.content,contains('$root/blob/$commit/store.dart#L2'));
+    expect(hits.content,contains('Editor.commit -> Store.save'));
+    expect(hits.content,contains('Next offset=8'));
+    expect(hits.content,contains('8/10 supported files'));
+    expect(calls.length,10);
+    final graph = await remote.execute({'url':root,'operation':'graph',
+        'symbol':'Store.save','relation':'callers'},context);
+    expect(graph.content,contains('Editor.commit -> Store.save (calls, editor.dart:4)'));
+    expect(calls.length,10);
+    final next = await remote.execute({...request,'offset':8},context);
+    expect(next.content,contains('9/10 supported files'));
+    expect(calls.length,11);
+  });
+
+  test('invalid remote queries do not access the network',() async {
+    for (final args in [
+      {'operation':'semantic','query':' '},
+      {'operation':'graph','symbol':'Store','relation':'reindex'},
+      {'operation':'graph','symbol':''},
+    ]) {
+      await expectLater(tool.execute({'url':root,...args},context),throwsA(isA<ToolFailure>()));
+    }
+    expect(calls,isEmpty);
+  });
+
   test('branch with slash and blob anchor',() async {
     final result = await tool.execute({'url':file,'operation':'read','ref':'feature/docs'},context);
     expect(calls.first.queryParameters['sha'],'feature/docs');
