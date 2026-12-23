@@ -331,7 +331,7 @@ class _AgentPanelState extends State<AgentPanel> {
     final json = jsonEncode(input);
     if (json.length > 200) {
       // Try to format compact JSON for readability, then truncate.
-      final formatted = _compactJsonEncode(input);
+      final formatted = _compactJsonEncode(input.cast<String, dynamic>());
       return formatted.length > 120
           ? '${formatted.substring(0, 120)}…'
           : formatted;
@@ -351,35 +351,6 @@ class _AgentPanelState extends State<AgentPanel> {
     final firstChunk = value.substring(0, maxLen);
     final lastChar = value.length > maxLen ? '…' : '';
     return '$firstChunk$lastChar';
-  }
-
-  /// Format tool output for readability: format JSON, truncate garbage.
-  String _formatOutput(_Block block) {
-    final raw = block.output!;
-    // Truncate excessively long outputs (model generated garbage)
-    if (raw.length > 10000) {
-      final truncated = raw.substring(0, 10000);
-      return '$truncated\n\n[Output truncated: ${raw.length} chars total. Only first 10000 shown.]';
-    }
-    // Try to parse and re-format JSON for readability
-    try {
-      final parsed = jsonDecode(raw);
-      if (parsed is Map || parsed is List) {
-        // It's JSON - format it nicely
-        final formatted = const JsonEncoder.withIndent('  ').convert(parsed);
-        return formatted;
-      }
-    } catch (_) {
-      // Not JSON, use as-is
-    }
-    // Check for repeated garbage patterns in non-JSON output
-    final repeated = RegExp(r'^(.+?)\1{10,}$').firstMatch(raw.trim());
-    if (repeated != null) {
-      final pattern = repeated.group(1)!;
-      final count = raw.length ~/ pattern.length;
-      return '${pattern} (repeated ~$count times — model output corruption, truncated)';
-    }
-    return raw;
   }
 
   /// Encode a Map as compact but readable JSON (2-space indent).
@@ -676,8 +647,7 @@ class _AgentPanelState extends State<AgentPanel> {
             child: Container(
               padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
-                color: theme.colorScheme.warningContainer ??
-                    theme.colorScheme.errorContainer,
+                color: theme.colorScheme.errorContainer,
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Row(
@@ -685,7 +655,7 @@ class _AgentPanelState extends State<AgentPanel> {
                   Icon(
                     Icons.warning_amber_rounded,
                     size: 16,
-                    color: theme.colorScheme.warning ?? theme.colorScheme.error,
+                    color: theme.colorScheme.onErrorContainer,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -694,7 +664,7 @@ class _AgentPanelState extends State<AgentPanel> {
                       'The agent can read files and chat, but cannot create or edit files. '
                       'Try opening the project from a file manager that exposes the real path.',
                       style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.warning ?? theme.colorScheme.error,
+                        color: theme.colorScheme.onErrorContainer,
                       ),
                     ),
                   ),
@@ -909,6 +879,35 @@ class _ReasoningBlock extends StatelessWidget {
 class _ToolBlock extends StatelessWidget {
   const _ToolBlock({required this.block});
   final _Block block;
+
+  /// Format tool output for readability: format JSON, truncate garbage.
+  String _formatOutput(_Block block) {
+    final raw = block.output!;
+    // Truncate excessively long outputs (model generated garbage)
+    if (raw.length > 10000) {
+      final truncated = raw.substring(0, 10000);
+      return '$truncated\n\n[Output truncated: ${raw.length} chars total. Only first 10000 shown.]';
+    }
+    // Try to parse and re-format JSON for readability
+    try {
+      final parsed = jsonDecode(raw);
+      if (parsed is Map || parsed is List) {
+        // It's JSON - format it nicely
+        final formatted = const JsonEncoder.withIndent('  ').convert(parsed);
+        return formatted;
+      }
+    } catch (_) {
+      // Not JSON, use as-is
+    }
+    // Check for repeated garbage patterns in non-JSON output
+    final repeated = RegExp(r'^(.+?)\1{10,}$').firstMatch(raw.trim());
+    if (repeated != null) {
+      final pattern = repeated.group(1)!;
+      final count = raw.length ~/ pattern.length;
+      return '${pattern} (repeated ~$count times — model output corruption, truncated)';
+    }
+    return raw;
+  }
 
   @override
   Widget build(BuildContext context) {

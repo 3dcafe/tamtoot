@@ -70,3 +70,4 @@ app.*.map.json
 **/.tamtoot/environment.local.json
 **/.tamtoot/mcp.json
 /.tamtoot/opencode/sessions/
+/test.txt
