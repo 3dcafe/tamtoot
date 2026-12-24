@@ -73,7 +73,8 @@ Future<void> main(List<String> args) async {
             baseURL: args[0],
             think: false,
             contextTokens: 32768,
-            outputTokens: 8192,
+            outputTokens: 4096,
+            timeoutSeconds: 1200,
           ),
         },
       ),
@@ -154,7 +155,7 @@ Future<void> main(List<String> args) async {
         'Ответь одним-двумя короткими предложениями. $feedback',
       );
       while (runner.isBusy(session.id)) {
-        if (timer.elapsed.inMinutes >= 8) {
+        if (timer.elapsed.inMinutes >= 60) {
           await runner.stop(session.id);
           break;
         }

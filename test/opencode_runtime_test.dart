@@ -245,6 +245,20 @@ void main() {
     expect(reply, isNot(contains('think')));
   });
 
+  test('assistant replies drop leaked harness reminders', () async {
+    final client = ScriptClient((_) => [
+      LlmTextDelta('<system-reminder>Follow the latest request.</system-reminder>\nГотово.'),
+      LlmFinish('stop'),
+    ]);
+    await run(
+      SessionRunner(root: root.path, store: store, config: config, client: client),
+      'Привет',
+    );
+    final reply = session.messages.last.parts.whereType<TextPart>().map((p) => p.text).join();
+    expect(reply, 'Готово.');
+    expect(reply, isNot(contains('system-reminder')));
+  });
+
   test('explicit read loads current session files before asking the model', () async {
     late ScriptClient client;
     client = ScriptClient((request) {
@@ -494,6 +508,69 @@ void main() {
     final withRun = await file.readAsString();
     expect(withRun, contains('app.Run();'));
     expect(withRun.indexOf('MapDelete("/notes/{id}"'), lessThan(withRun.indexOf('app.Run()')));
+    await file.writeAsString(
+      'app.MapPost("/notes", (Note note) => {\n'
+      '  notes.Add(note);\n'
+      '});\n'
+      'app.Run();\n',
+    );
+    await tools['edit']!.execute(
+      {
+        'path': 'Program.cs',
+        'oldString': 'app.MapPost("/notes", (Note note) => {',
+        'newString':
+            'app.MapPost("/notes", (Note note) => {\n'
+            '\tapp.MapGet("/notes/{id}", (string id) => {\n'
+            '\t\treturn Results.Ok(id);\n'
+            '\t});',
+      },
+      ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'nested',
+        preserveExisting: true,
+      ),
+    );
+    final hoisted = await file.readAsString();
+    expect(hoisted, contains('notes.Add(note);'));
+    expect(
+      hoisted.indexOf('MapGet("/notes/{id}"'),
+      greaterThan(hoisted.indexOf('notes.Add(note);')),
+    );
+    expect(
+      hoisted.indexOf('MapGet("/notes/{id}"'),
+      lessThan(hoisted.indexOf('app.Run()')),
+    );
+    await file.writeAsString(
+      'app.MapPost("/notes", (Note note) => {\n'
+      '  notes.Add(note);\n'
+      '});\n'
+      'app.Run();\n',
+    );
+    await tools['edit']!.execute(
+      {
+        'path': 'Program.cs',
+        'oldString': 'app.Run();',
+        'newString':
+            'notes = Load();\n'
+            'app.MapPost("/notes", (Note note) => {\n'
+            '  notes.Add(note);\n'
+            '  Save();\n'
+            '});\n'
+            'app.Run();',
+      },
+      ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'dup',
+        preserveExisting: true,
+      ),
+    );
+    final deduped = await file.readAsString();
+    expect('MapPost("/notes"'.allMatches(deduped), hasLength(1));
+    expect(deduped, contains('Save();'));
+    expect(deduped, contains('app.Run();'));
+    await file.writeAsString(withRun);
     final read = await tools['read']!.execute(
       {'path': 'Program.cs'},
       ToolContext(root: root.path, sessionId: 's', callId: 'r'),

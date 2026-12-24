@@ -54,6 +54,11 @@ String _visibleReply(String text) {
     '',
   );
   out = out.replaceAll(RegExp(r'</?think>', caseSensitive: false), '');
+  out = out.replaceAll(
+    RegExp(r'<system-reminder>[\s\S]*?</system-reminder>', caseSensitive: false),
+    '',
+  );
+  out = out.replaceAll(RegExp(r'</?system-reminder>', caseSensitive: false), '');
   out = out.replaceFirst(
     RegExp(
       r'^\s*(?:Keep (?:it |response )?concise[^\n]*|Do not use markdown[^\n]*)\n+',
@@ -65,7 +70,7 @@ String _visibleReply(String text) {
       .split('\n')
       .where(
         (line) => !RegExp(
-          r'^\s*(?:Use code_graph only|Use a short unique oldString|Find the relevant code|If a check fails, fix the cause)',
+          r'^\s*(?:Use code_graph only|Use a short unique oldString|Find the relevant code|If a check fails, fix the cause|Harness reminders|Treat existing files)',
           caseSensitive: false,
         ).hasMatch(line),
       )
@@ -90,10 +95,14 @@ String _systemPrompt(List<Tool> tools) {
       : '';
   return '''
 You are Tamtoot, a coding agent in the user's project. Use project-relative paths. Shell starts in the project root.
+Harness reminders in system-reminder tags are instructions, not user text. Follow them and do not repeat them.
 $shell$graph$web
-Find the relevant code before changing it. Read the exact target lines, then make the smallest edit that solves the task. Preserve previous features, imports and handlers. Insert new code; do not replace an existing handler with a different one.
-Use a short unique oldString from the current file, without line numbers. Use write only for a new file. Use shell for focused checks. Prefer one useful tool call at a time.
-If a check fails, fix the cause. When finished, reply in the user's language with one or two short sentences: what changed and what was checked. Do not repeat tool output, plans or thinking tags.
+Find the relevant code before changing it. Read the exact target lines, then make the smallest edit that solves the task.
+Match the surrounding style, names and structure. Preserve previous features, imports and handlers. Insert new code; do not replace an existing handler with a different one. Register each HTTP handler at the top level before app.Run(), never inside another handler. Do not register the same method and path twice; update the existing handler.
+Treat existing files as user work. Investigate before overwriting or deleting them.
+Use a short unique oldString from the current file, without line numbers. Use write only for a new file.
+Use tools instead of describing a plan. Prefer one useful tool call at a time. Use shell for the real check the task asks for, such as the project build or analyzer.
+If a check fails, fix the cause and run the same check again. When finished, reply in the user's language with one or two short sentences: what changed and what was checked. Do not repeat tool output, plans or thinking tags.
 '''.trim();
 }
 

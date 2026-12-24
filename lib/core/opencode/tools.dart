@@ -388,6 +388,115 @@ String? _lostRoute(String before, String after) {
 bool _lostRun(String before, String after) =>
     before.contains('app.Run(') && !after.contains('app.Run(');
 
+String _routeKey(RegExpMatch match) =>
+    '${match.group(1)!.toUpperCase()} ${match.group(2)}';
+
+String? _nestedNewRoute(String before, String after) {
+  final existing = {for (final match in _httpRoute.allMatches(before)) _routeKey(match)};
+  for (final match in _httpRoute.allMatches(after)) {
+    final route = _routeKey(match);
+    if (existing.contains(route)) continue;
+    if (_braceDepth(after, match.start) > 0) return route;
+  }
+  return null;
+}
+
+int _routeStatementEnd(String source, int start) {
+  var i = start;
+  var paren = 0;
+  var brace = 0;
+  var quote = 0;
+  var seenCall = false;
+  for (; i < source.length; i++) {
+    final ch = source[i];
+    if (quote != 0) {
+      if (ch == '\\') {
+        i++;
+        continue;
+      }
+      if (ch.codeUnitAt(0) == quote) quote = 0;
+      continue;
+    }
+    if (ch == "'" || ch == '"') {
+      quote = ch.codeUnitAt(0);
+    } else if (ch == '(') {
+      paren++;
+      seenCall = true;
+    } else if (ch == ')') {
+      paren--;
+    } else if (ch == '{') {
+      brace++;
+    } else if (ch == '}') {
+      brace--;
+    }
+    if (seenCall && paren <= 0 && brace <= 0) {
+      i++;
+      if (i < source.length && source[i] == ';') i++;
+      break;
+    }
+  }
+  return i;
+}
+
+String _extractRouteStatement(String source, int start) =>
+    source.substring(start, _routeStatementEnd(source, start)).trim();
+
+Map<String, int> _routeCounts(String source) {
+  final counts = <String, int>{};
+  for (final match in _httpRoute.allMatches(source)) {
+    final route = _routeKey(match);
+    counts[route] = (counts[route] ?? 0) + 1;
+  }
+  return counts;
+}
+
+String? _duplicateRoute(String before, String after) {
+  final previous = _routeCounts(before);
+  for (final entry in _routeCounts(after).entries) {
+    if (entry.value > 1 && entry.value > (previous[entry.key] ?? 0)) {
+      return entry.key;
+    }
+  }
+  return null;
+}
+
+String _keepLastRoutes(String source) {
+  final matches = _httpRoute.allMatches(source).toList();
+  final last = <String, int>{};
+  for (var i = 0; i < matches.length; i++) {
+    last[_routeKey(matches[i])] = i;
+  }
+  final drop = <({int start, int end})>[];
+  for (var i = 0; i < matches.length; i++) {
+    if (last[_routeKey(matches[i])] == i) continue;
+    drop.add((
+      start: matches[i].start,
+      end: _routeStatementEnd(source, matches[i].start),
+    ));
+  }
+  var result = source;
+  for (final range in drop.reversed) {
+    result = result.replaceRange(range.start, range.end, '');
+  }
+  return result;
+}
+
+String _hoistNestedRoutes(String before, String after) {
+  var result = before;
+  final existing = {for (final match in _httpRoute.allMatches(before)) _routeKey(match)};
+  for (final match in _httpRoute.allMatches(after)) {
+    final route = _routeKey(match);
+    if (existing.contains(route)) continue;
+    final statement = _extractRouteStatement(after, match.start);
+    if (statement.isEmpty) continue;
+    final run = result.indexOf('app.Run(');
+    final at = run >= 0 ? run : result.length;
+    result = _insertKeepingOriginal(result, at, statement);
+    existing.add(route);
+  }
+  return result;
+}
+
 int _braceDepth(String source, int end) {
   var depth = 0;
   var quote = 0;
@@ -452,17 +561,34 @@ String _keepPreservedRoutes(
   String Function() insert,
 ) {
   if (!context.preserveExisting) return after;
-  if (_lostRoute(before, after) == null && !_lostRun(before, after)) return after;
-  final inserted = insert();
-  if (_lostRoute(before, inserted) == null && !_lostRun(before, inserted)) {
+  final nested = _nestedNewRoute(before, after);
+  final duplicate = _duplicateRoute(before, after);
+  if (_lostRoute(before, after) == null &&
+      !_lostRun(before, after) &&
+      nested == null &&
+      duplicate == null) {
+    return after;
+  }
+  var inserted = nested == null ? after : _hoistNestedRoutes(before, after);
+  if (nested == null &&
+      (_lostRoute(before, after) != null || _lostRun(before, after))) {
+    inserted = insert();
+  }
+  if (_duplicateRoute(before, inserted) != null) {
+    inserted = _keepLastRoutes(inserted);
+  }
+  if (_lostRoute(before, inserted) == null &&
+      !_lostRun(before, inserted) &&
+      _nestedNewRoute(before, inserted) == null &&
+      _duplicateRoute(before, inserted) == null) {
     return inserted;
   }
-  final route = _lostRoute(before, after);
+  final route = _lostRoute(before, after) ?? nested ?? duplicate;
   throw ToolFailure(
     route == null
         ? 'Preserved app.Run(). Insert the new handler before app.Run().'
-        : 'Preserved existing route $route. Insert the new handler without removing previous routes. '
-            'Keep the original lines in the replacement and add the new code after them.',
+        : 'Preserved existing route $route. Insert the new handler at the top level, before app.Run(), '
+            'not inside another handler. Keep the original lines and add the new code after them.',
   );
 }
 
