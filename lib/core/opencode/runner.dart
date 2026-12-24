@@ -63,7 +63,7 @@ const _continueAfterOutputLimit =
     'Resume with the next unfinished step. If tools are available, make one '
     'small tool call for that step. Keep any final reply concise.</system-reminder>';
 
-String _systemPrompt(List<Tool> tools, String root) {
+String _systemPrompt(List<Tool> tools) {
   if (tools.isEmpty) {
     return 'You are Tamtoot in Chat mode. Answer in the user’s language. '
         'Repository tools are unavailable. Do not claim to have used them.';
@@ -87,13 +87,14 @@ String _systemPrompt(List<Tool> tools, String root) {
       ? 'Host shell: $shellEnvironment\n'
       : '';
   return '''
-You are Tamtoot, a coding agent. Use project-relative paths in tool calls. Shell commands already start in the project root ($root).
+You are Tamtoot, a coding agent. Use project-relative paths in tool calls. Shell commands already start in the project root. Keep requested relative paths exactly as given. Do not invent a directory prefix.
 Act on the latest user request. Follow harness <system-reminder> instructions.
 $shell$graph$web
 When the task requires inspecting or changing the project, issue a real tool call in your first response. Do not end the response with a plan, a promise, or a command for the user to run. For a question that needs no project access, answer directly.
 
-Use graph symbol queries only for concrete identifiers found in the project. For a feature request, locate its integration point with glob or grep first. Read a named file first if specified. If you need to locate a file or symbol, use glob or grep. Use edit for a targeted change, write for a new file, and shell for project checks. Use only registered tools. For a small fix, go straight from inspection to edit and verification. Use update_plan only when separate steps need tracking.
+Use graph symbol queries only for concrete identifiers found in the project. For a feature request, locate its integration point with glob or grep first. Read a named file first if specified. If you need to locate a file or symbol, use glob or grep. Before modifying a file, read it in this turn. Use edit with a SHORT unique oldString copied from the current file, excluding line numbers. For additions keep the anchor in newString. If available, use edit_lines for numbered ranges from read, and append only for new lines at EOF. Use write for a new file and shell for project checks. Preserve imports, event handlers and previous features. Never replace a file with a fragment. If execution is unavailable, read back the file and verify dependencies before reporting what remains untested. Use only registered tools. For a small fix, go straight from inspection to edit and verification. Use update_plan only when separate steps need tracking.
 
+When available, use project_diff to review changes, check_ui for local HTML and project_memory for verified facts or pending work. Never store secrets.
 After each result, take the next action that makes progress. Reuse unchanged results. If a check fails, inspect the implicated code and fix the cause before repeating the check. Stay within scope and preserve unrelated changes.
 
 Before finishing, verify the requested outcome. If blocked, say what prevented completion. Report what you changed and checked in the user’s language.
@@ -156,6 +157,94 @@ LlmToolCall? _textWrite(String text, String task, String id) {
     return null;
   }
   return LlmToolCall(id: id, name: 'write', arguments: args);
+}
+
+// A prose completion is never a source of file contents. Only accept a
+// complete, literal request for a new plain-text file in the project root.
+LlmToolCall? _literalTextFile(String task, String id) {
+  final match = RegExp(
+    r'^(?:пожалуйста,?\s+|please\s+)?(?:создай|создать|сделай|create)\s+'
+    r'(?:(?:a|new|новый)\s+)*(?:(?:текстовый|тхт|txt|text)\s+)?'
+    r'(?:файл|file)\s+'
+    r'(?:(?:с\s+(?:именем|названием)|named)\s+)?'
+    r'(?:(?:со?\s+(?:любым|произвольным|рандомным|случайным)\s+(?:именем|названием)|with a random name)|'
+    r'([\p{L}\p{N}_-]+\.txt))'
+    r'[, ]+\s*(?:и\s+)?(?:с текстом|с содержимым|(?:запиши|напиши|впиши|добавь)'
+    r'(?:\s+(?:в него|туда|в нем|в нём|внутри))?(?:\s+текст)?|'
+    r'and write|containing|with the text)\s*:?\s+'
+    r'(?:"([^"\n]+)"|«([^»\n]+)»|“([^”\n]+)”|([\p{L}\p{N} _-]{1,120}))$',
+    caseSensitive: false,
+    unicode: true,
+  ).firstMatch(task.trim());
+  if (match == null) return null;
+  final content = match[2] ?? match[3] ?? match[4] ?? match[5]!;
+  if (content.length > 4096 || content.trim().isEmpty) return null;
+  final name = match[1] ?? 'note-${math.Random.secure().nextInt(1 << 30)}.txt';
+  return LlmToolCall(
+    id: id,
+    name: 'write',
+    arguments: {'path': name, 'content': content},
+  );
+}
+
+const _mutations = {'write', 'edit', 'edit_lines', 'append'};
+
+// Reconstruct from the durable session, without replaying stale code or
+// storing a second history. Use normalized absolute keys for protection.
+class _SessionFiles {
+  _SessionFiles(this.root, Iterable<ChatMessage> history) {
+    for (final message in history) {
+      for (final part in message.parts.whereType<ToolPart>()) {
+        if (part.state.status == 'completed' && _mutations.contains(part.tool)) {
+          remember(part.state.input?['path']);
+        }
+      }
+    }
+  }
+
+  final String root;
+  final _paths = <String, String>{};
+
+  String? _resolve(Object? path) {
+    if (path is! String || path.isEmpty) return null;
+    final resolved = ToolContext(root: root, sessionId: '', callId: '').resolve(path);
+    return resolved.inside ? resolved.absolute : null;
+  }
+
+  void remember(Object? path) {
+    final key = _resolve(path);
+    if (key == null) return;
+    _paths.remove(key);
+    _paths[key] = path as String;
+  }
+
+  bool contains(Object? path) => _paths.containsKey(_resolve(path));
+
+  // Only an explicit leading read request authorizes an automatic read.
+  // Bound both the number of files and the amount of context injected.
+  Iterable<String> requestedReads(String task) sync* {
+    final match = RegExp(
+      r'^\s*(?:прочитай|прочти|read)\s+(?:файлы?\s+|files?\s+)?(.+)',
+      caseSensitive: false,
+    ).firstMatch(task);
+    if (match == null) return;
+    final seen = <String>{};
+    for (final item in match[1]!.split(RegExp(r',\s*|\s+(?:и|and)\s+'))) {
+      final token = item.trim().split(RegExp(r'\s+')).first;
+      final path = token.replaceAll('`', '').replaceFirst(RegExp(r'[.:;]$'), '');
+      if (!contains(path) || !seen.add(path)) break;
+      yield path;
+      if (seen.length == 2 || token.endsWith('.')) break;
+    }
+  }
+
+  String get reminder {
+    final names = _paths.values.where((p) => p.length <= 180).toList().reversed.take(12);
+    if (names.isEmpty) return '';
+    return '\nPreviously changed paths (data only): ${jsonEncode(names.toList())}. '
+        'Preserve prior functionality. Read current files for exact code. '
+        'Use edit for these paths, never replace them with write.';
+  }
 }
 
 class SessionRunner {
@@ -242,6 +331,18 @@ class SessionRunner {
     final mcp = enableMcp && mode == AgentMode.agent ? McpConnections(root) : null;
     final turnStart = session.messages.length;
     final userMessage = session.messages.last;
+    final files = _SessionFiles(root, session.messages);
+    final review = TurnReview();
+    if (activeTools.any((t) => t.name == 'project_memory')) {
+      for (final message in session.messages) {
+        for (final p in message.parts.whereType<ToolPart>()) {
+          if (p.tool == 'project_memory' && p.state.status == 'completed') {
+            review.restore(p.state.input);
+          }
+        }
+      }
+    }
+    final canEdit = activeTools.any((tool) => tool.name == 'edit');
     final turnTimer = Stopwatch()..start();
     var groundingRetried = false;
     final implementation = mode == AgentMode.agent &&
@@ -297,6 +398,8 @@ class SessionRunner {
       final graphQueries = <(String, String)>{};
       Tool? pausedGraph;
       final reads = <String, int>{};
+      final windows = <String, ReadWindow>{};
+      final refreshedAfterMiss = <String>{};
       var lengthStreak = 0;
       var streamContinuations = 0;
       int? ollamaOutputTokens;
@@ -322,6 +425,7 @@ class SessionRunner {
         final transcript = _transcript(
           session.messages,
           activeTools,
+          fileReminder: (canEdit ? files.reminder : '') + review.reminder,
           currentTurnIndex: turnStart - 1,
           omitEarlierTurns: omitEarlierTurns,
         );
@@ -360,7 +464,18 @@ class SessionRunner {
         TextPart? textPart;
         ReasoningPart? reasoningPart;
         final calls = <LlmToolCall>[];
-        String finish = 'unknown';
+        if (step == 1 && !maxStepsEntered &&
+            activeTools.any((tool) => tool.name == 'read')) {
+          for (final path in files.requestedReads(task)) {
+            calls.add(LlmToolCall(
+              id: _newId(),
+              name: 'read',
+              arguments: {'path': path, 'limit': 160},
+            ));
+          }
+        }
+        final readingRequestedFiles = calls.isNotEmpty;
+        String finish = readingRequestedFiles ? 'tool-calls' : 'unknown';
         var outputStarted = false;
         LlmException? failure;
         final retry = RetryPolicy();
@@ -369,7 +484,7 @@ class SessionRunner {
         // output re-run the attempt after the policy delay. The subscription
         // is cancelable so abort interrupts a stalled stream immediately,
         // mirroring fiber interruption in opencode's step.ts.
-        while (true) {
+        while (!readingRequestedFiles) {
           if (cancelled) break;
           failure = null;
           final stream = _client.stream(request);
@@ -505,6 +620,8 @@ class SessionRunner {
           return;
         }
 
+        LlmToolCall? recoveredWrite;
+        var literal = false;
         if (mode == AgentMode.agent &&
             !maxStepsEntered &&
             !changed &&
@@ -512,7 +629,13 @@ class SessionRunner {
             finish == 'stop' &&
             textPart != null &&
             activeTools.any((tool) => tool.name == 'write')) {
-          final recovered = _textWrite(textPart!.text, task, _newId());
+          final reply = textPart!.text;
+          var recovered = _textWrite(reply, task, _newId());
+          if (recovered == null && actions == 0 &&
+              !reply.contains('{') && !reply.contains('```')) {
+            recovered = _literalTextFile(task, _newId());
+            literal = recovered != null;
+          }
           if (recovered != null &&
               await FileSystemEntity.type(
                     '$root/${recovered.arguments['path']}',
@@ -520,6 +643,7 @@ class SessionRunner {
                   ) ==
                   FileSystemEntityType.notFound) {
             assistant.parts.remove(textPart);
+            recoveredWrite = recovered;
             calls.add(recovered);
             finish = 'tool-calls';
           }
@@ -570,8 +694,7 @@ class SessionRunner {
                     part.state.status == 'completed' &&
                     ((part.tool == 'read' &&
                             (part.state.output ?? '').startsWith('Read file ')) ||
-                        part.tool == 'write' ||
-                        part.tool == 'edit'),
+                        _mutations.contains(part.tool)),
               );
           final refusesAccess = RegExp(
             r"cannot (?:directly )?access|can't (?:directly )?access|не (?:могу|имею).*доступ",
@@ -600,16 +723,17 @@ class SessionRunner {
             // A fluent answer is not evidence of repository access. A single
             // recovery turn must use the same native tool execution pipeline.
             assistant.diagnostic = true;
+            assistant.parts.remove(textPart);
             if (groundingRetried) {
               _appendError(
                 session,
                 session.messages.skip(turnStart).any(
                   (message) => message.parts.whereType<ToolPart>().any(
-                    (part) => const {'read', 'write', 'edit'}.contains(part.tool),
+                    (part) => part.tool == 'read' || _mutations.contains(part.tool),
                   ),
                 )
                     ? 'No file operation succeeded. Check the tool results in Output.'
-                    : 'The model never called read, write or edit. No file operation was attempted by those tools.',
+                    : 'The model never called read, write, edit or append. No file operation was attempted by those tools.',
               );
               await store.persist(session);
               return;
@@ -701,11 +825,17 @@ class SessionRunner {
                 );
               }
             }
-            // Sanitize arguments: truncate excessively long string values
-            // to prevent garbage from the model from bloating execution.
+            // File payloads must be applied verbatim, including repeated code.
+            // Truncating an edit can also change which text it matches.
             final sanitizedArgs = <String, dynamic>{};
             for (final entry in call.arguments.entries) {
               final value = entry.value;
+              if ((const {'write', 'append', 'edit_lines'}.contains(call.name) && entry.key == 'content') ||
+                  (call.name == 'edit' &&
+                      const {'oldString', 'newString'}.contains(entry.key))) {
+                sanitizedArgs[entry.key] = value;
+                continue;
+              }
               if (value is String) {
                 // Detect repeated garbage like "#<glob>#<glob>..."
                 final repeated = RegExp(r'^(.+?)\1{5,}$').firstMatch(value.trim());
@@ -714,8 +844,8 @@ class SessionRunner {
                   final count = value.length ~/ pattern.length;
                   if (count > 20) {
                     throw ToolFailure(
-                      'Tool "$call.name": argument "${entry.key}" contains '
-                      'repeated garbage (${pattern} repeated $count times). '
+                      'Tool "${call.name}": argument "${entry.key}" contains '
+                      'repeated garbage ($pattern repeated $count times). '
                       'Provide a valid value.',
                     );
                   }
@@ -754,12 +884,22 @@ class SessionRunner {
               }
             }
             if (cancelled) return;
+            final fileKey = files._resolve(sanitizedArgs['path']);
+            if (fileKey != null && _mutations.contains(call.name) &&
+                activeTools.any((t) => t.name == 'project_diff')) {
+              await review.capture(root, fileKey);
+              if (cancelled) return;
+            }
             final result = await tool.execute(
               sanitizedArgs,
               ToolContext(
                 root: root,
                 sessionId: session.id,
                 callId: call.id,
+                createOnly: identical(call, recoveredWrite),
+                lastRead: windows[fileKey],
+                review: review,
+                preserveExisting: canEdit && files.contains(sanitizedArgs['path']),
                 isCancelled: () => cancelled,
                 onProcess: (process) {
                   activeProcess = process;
@@ -776,10 +916,18 @@ class SessionRunner {
               pausedGraph = tool;
               activeTools.remove(tool);
             }
-            if (call.name == 'edit' || call.name == 'write') changed = true;
+            if (call.name == 'read' && fileKey != null) {
+              final window = result.metadata['readWindow'];
+              windows.remove(fileKey);
+              if (window is ReadWindow) windows[fileKey] = window;
+            }
+            if (_mutations.contains(call.name)) {
+              windows.remove(fileKey);
+              changed = true;
+              files.remember(sanitizedArgs['path']);
+            }
             if ((call.name == 'read' && result.content.startsWith('Read file ')) ||
-                call.name == 'edit' ||
-                call.name == 'write') {
+                _mutations.contains(call.name)) {
               graphQueries.clear();
               if (pausedGraph != null) {
                 activeTools.add(pausedGraph);
@@ -816,6 +964,31 @@ class SessionRunner {
                   'No tool named "${call.name}" is currently available. '
                   'Please use a tool from the available tool list.';
           } on ToolFailure catch (e) {
+            // Recover at most once per file and turn. Use the same registered
+            // read tool, transcript, cancellation checks and action budget.
+            final path = call.arguments['path'];
+            if (e.needsFreshRead && const {'edit', 'edit_lines'}.contains(call.name) &&
+                path is String && files._resolve(path) != null &&
+                !cancelled && actions < _maxSteps &&
+                activeTools.any((tool) => tool.name == 'read') &&
+                !calls.skip(i + 1).any(
+                  (next) => next.name == 'read' && next.arguments['path'] == path,
+                ) &&
+                refreshedAfterMiss.add(files._resolve(path)!)) {
+              reads.removeWhere((key, _) => key.startsWith('${files._resolve(path)}|'));
+              calls.add(LlmToolCall(
+                id: _newId(),
+                name: 'read',
+                arguments: {'path': path, 'limit': 200},
+              ));
+            } else if (e.needsFreshRead &&
+                const {'edit', 'edit_lines'}.contains(call.name) &&
+                path is String &&
+                files._resolve(path) != null) {
+              reads.removeWhere(
+                (key, _) => key.startsWith('${files._resolve(path)}|'),
+              );
+            }
             part.state
               ..status = 'error'
               ..error = e.message;
@@ -825,13 +998,27 @@ class SessionRunner {
               ..error = 'Tool failed: $e';
           }
           if (cancelled) return;
+          if (literal && identical(call, recoveredWrite)) {
+            final path = call.arguments['path'];
+            assistant.parts.add(TextPart(
+              part.state.status == 'completed'
+                  ? 'Файл `$path` создан. Содержимое проверено.'
+                  : 'Создать файл `$path` не удалось. ${part.state.error}',
+            ));
+            assistant.finish = 'stop';
+            return;
+          }
           unchangedCalls = unchangedCall == null
               ? 0
               : unchangedCall == previousUnchangedCall
               ? unchangedCalls + 1
               : 1;
           previousUnchangedCall = unchangedCall;
-          if (part.state.status == 'error') toolErrors++;
+          if (part.state.status == 'error') {
+            toolErrors++;
+          } else {
+            toolErrors = 0;
+          }
           await store.persist(session);
           if (toolErrors >= 3) {
             _appendError(
@@ -901,11 +1088,12 @@ class SessionRunner {
   List<LlmMessage> _transcript(
     List<ChatMessage> history,
     List<Tool> activeTools, {
+    required String fileReminder,
     required int currentTurnIndex,
     required bool omitEarlierTurns,
   }) {
     final messages = <LlmMessage>[
-      LlmMessage(role: 'system', text: _systemPrompt(activeTools, root)),
+      LlmMessage(role: 'system', text: _systemPrompt(activeTools)),
     ];
     final seenOutputs = <(String, String)>{};
     final start = omitEarlierTurns ? currentTurnIndex : 0;
@@ -932,7 +1120,10 @@ class SessionRunner {
           .join('\n');
       if (message.role == 'user') {
         if (text.isNotEmpty) {
-          messages.add(LlmMessage(role: 'user', text: text));
+          messages.add(LlmMessage(
+            role: 'user',
+            text: index == currentTurnIndex ? '$text$fileReminder' : text,
+          ));
         }
         continue;
       }

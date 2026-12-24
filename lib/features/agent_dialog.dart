@@ -255,18 +255,19 @@ class _AgentPanelState extends State<AgentPanel> {
       }
       if (_busy && !running && _mode == AgentMode.agent) {
         final lastUser = entries.lastIndexWhere((entry) => entry.role == 'user');
-        final counts = {'read': 0, 'write': 0, 'edit': 0};
+        final counts = {'read': 0, 'write': 0, 'edit': 0, 'append': 0};
         var failures = 0;
         for (final entry in entries.skip(lastUser + 1)) {
           for (final block in entry.blocks) {
-            if (block.kind != 'tool' || !counts.containsKey(block.text)) continue;
-            counts[block.text] = counts[block.text]! + 1;
+            final name = block.text == 'edit_lines' ? 'edit' : block.text;
+            if (block.kind != 'tool' || !counts.containsKey(name)) continue;
+            counts[name] = counts[name]! + 1;
             if (block.status == 'error') failures++;
           }
         }
         widget.session.log(
           'Agent file calls: read=${counts['read']}, write=${counts['write']}, '
-          'edit=${counts['edit']}, failed=$failures',
+          'edit=${counts['edit']}, append=${counts['append']}, failed=$failures',
         );
       }
       setState(() {
@@ -459,7 +460,7 @@ class _AgentPanelState extends State<AgentPanel> {
           historical: historical,
         );
       } else if (block.kind == 'tool' && block.status == 'completed' &&
-          (block.text == 'write' || block.text == 'edit')) {
+          const {'write', 'edit', 'edit_lines', 'append'}.contains(block.text)) {
         final fresh = widget.session.logAgentEvent(
           id, messageId, index,
           'Agent [${block.text}] completed: ${block.detail ?? ''}',
@@ -968,7 +969,7 @@ class _ToolBlock extends StatelessWidget {
     if (repeated != null) {
       final pattern = repeated.group(1)!;
       final count = raw.length ~/ pattern.length;
-      return '${pattern} (repeated ~$count times — model output corruption, truncated)';
+      return '$pattern (repeated ~$count times — model output corruption, truncated)';
     }
     return raw;
   }

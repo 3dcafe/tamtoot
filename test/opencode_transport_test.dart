@@ -238,11 +238,16 @@ void main() {
         'read',
         'write',
         'edit',
+        'edit_lines',
+        'append',
         'shell',
         'glob',
         'grep',
         'code_graph',
         'update_plan',
+        'project_memory',
+        'project_diff',
+        'check_ui',
       ]);
       expect(sent.first['function']['parameters']['type'], 'object');
     });

@@ -265,10 +265,13 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       );
     }
     return ListView(
+      primary: false,
+      physics: const NeverScrollableScrollPhysics(),
       shrinkWrap: true,
       padding: const EdgeInsets.all(12),
       children: [
         DropdownButtonFormField<String>(
+          isExpanded: true,
           initialValue: _providerId,
           decoration: const InputDecoration(labelText: 'Agent provider'),
           items: const [
@@ -346,6 +349,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
+            isExpanded: true,
             initialValue: _models.contains(_selectedModel)
                 ? _selectedModel
                 : null,

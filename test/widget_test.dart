@@ -433,7 +433,10 @@ void main() {
       expect(document.editor.text, contains("child: Text('hello')"));
       await tester.tap(find.byType(CodeEditor), buttons: kSecondaryMouseButton);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Remove widget wrapper'));
+      final unwrap = find.text('Remove widget wrapper');
+      await tester.ensureVisible(unwrap);
+      await tester.pumpAndSettle();
+      await tester.tap(unwrap);
       await tester.pumpAndSettle();
       expect(document.editor.text, source);
       document.editor.undo();

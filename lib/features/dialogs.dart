@@ -282,6 +282,41 @@ class _CommandPaletteState extends State<CommandPalette> {
   }
 }
 
+class _SettingsScrollPane extends StatefulWidget {
+  const _SettingsScrollPane({required super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<_SettingsScrollPane> createState() => _SettingsScrollPaneState();
+}
+
+class _SettingsScrollPaneState extends State<_SettingsScrollPane> {
+  final _controller = ScrollController(keepScrollOffset: false);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scrollbar(
+    controller: _controller,
+    interactive: true,
+    thumbVisibility: true,
+    child: ScrollConfiguration(
+      behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+      child: SingleChildScrollView(
+        controller: _controller,
+        primary: false,
+        padding: const EdgeInsetsDirectional.only(end: 14),
+        child: widget.child,
+      ),
+    ),
+  );
+}
+
 class SettingsDialog extends StatefulWidget {
   const SettingsDialog({
     super.key,
@@ -327,6 +362,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
       );
 
   Widget navigation() => ListView(
+    primary: false,
     children: [
       for (final entry in sections.entries.where(
         (entry) => entry.key != 'flutter' && entry.key != 'dotnet',
@@ -381,7 +417,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   ),
                 ),
                 Expanded(
-                  child: SingleChildScrollView(
+                  child: _SettingsScrollPane(
                     key: ValueKey('settings-content-$section'),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,

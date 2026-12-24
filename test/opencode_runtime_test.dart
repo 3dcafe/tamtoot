@@ -77,6 +77,387 @@ void main() {
     }).timeout(const Duration(seconds: 5));
   }
 
+  test('project notes survive reopening and diff starts fresh per turn', () async {
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final step = client.requests.length;
+      final calls = <int, (String, Map<String, dynamic>)>{
+        1: ('project_memory', {'key':'ui','note':'Keep the reset handler'}),
+        2: ('write', {'path':'app.js','content':'reset();'}),
+        3: ('project_diff', {}),
+        5: ('project_diff', {}),
+        6: ('project_memory', {'key':'ui','note':''}),
+      };
+      if (step == 4) expect(request.messages.last.text, contains('+reset();'));
+      if (step == 5) expect(request.messages.last.text, contains('Keep the reset handler'));
+      if (step == 6) expect(request.messages.last.text, contains('No tracked changes'));
+      if (step == 8) expect(request.messages.last.text, isNot(contains('Keep the reset handler')));
+      final call = calls[step];
+      if (call == null) return [LlmTextDelta('ok'), LlmFinish('stop')];
+      return [
+        LlmToolCallEvent(LlmToolCall(id:'memory-$step',name:call.$1,arguments:call.$2)),
+        LlmFinish('tool-calls'),
+      ];
+    });
+    for (final prompt in ['Save UI', 'Review', 'Done']) {
+      await run(SessionRunner(root:root.path,store:store,config:config,client:client),prompt);
+      store = SessionStore(root.path);
+      session = (await store.get(session.id))!;
+    }
+    expect(client.requests.length, 8);
+  });
+
+  test('check_ui rejects outside pages and remote scripts', () async {
+    final tool = defaultTools().singleWhere((t) => t.name == 'check_ui');
+    final c = ToolContext(root:root.path,sessionId:'s',callId:'a');
+    await File('${root.path}/index.html').writeAsString('<script src="https://invalid.example/a.js"></script>');
+    for (final path in ['../page.html','index.html']) {
+      await expectLater(tool.execute({'path':path},c),throwsA(isA<ToolFailure>()));
+    }
+  });
+
+  test('check_ui executes local JS and detects missing elements and errors', () async {
+    final tool = defaultTools().singleWhere((t) => t.name == 'check_ui');
+    final c = ToolContext(root:root.path,sessionId:'s',callId:'a');
+    await File('${root.path}/index.html').writeAsString('<body><script src="app.js"></script></body>');
+    final js = File('${root.path}/app.js');
+    await js.writeAsString('document.body.id="good";');
+    final args = {'selectors':['#good'],'width':360};
+    expect((await tool.execute(args,c)).content,startsWith('PASS'));
+    await js.writeAsString('throw Error("broken");');
+    final result=(await tool.execute(args,c)).content;
+    expect(result,startsWith('FAIL'));
+    expect(result,contains('#good'));
+    expect(result,contains('broken'));
+  },skip:Platform.environment['TAMTOOT_CHROME_TEST']!='1');
+
+  test('ten turns preserve earlier features and human edits after restart', () async {
+    final file = File('${root.path}/app.js');
+    final expected = <String>[];
+    for (var turn = 1; turn <= 10; turn++) {
+      if (turn == 5) {
+        expected.add('// human edit');
+        await file.writeAsString(expected.join('\n'));
+        final id = session.id;
+        store = SessionStore(root.path);
+        session = (await store.get(id))!;
+      }
+      final feature = 'function feature$turn() {}';
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final step = client.requests.length;
+        List<LlmEvent> call(String name, Map<String, dynamic> input) => [
+          LlmToolCallEvent(LlmToolCall(
+            id: 'turn-$turn-$step', name: name, arguments: input,
+          )),
+          LlmFinish('tool-calls'),
+        ];
+        if (step == 1) {
+          if (turn > 1) {
+            expect(request.messages.last.text, contains('app.js'));
+            expect(request.messages.expand((m) => m.toolCalls), isEmpty);
+          }
+          return call('write', {'path': './app.js', 'content': feature});
+        }
+        if (turn > 1 && step == 2) {
+          expect(request.messages.last.text, contains('Preserved'));
+          expect(file.readAsStringSync(), expected.join('\n'));
+          return call('read', {'path': 'app.js'});
+        }
+        if (turn > 1 && step == 3) {
+          expect(request.messages.last.text, contains(expected.last));
+          if (turn.isEven) {
+            return call('edit_lines', {
+              'path': 'app.js',
+              'startLine': expected.length,
+              'endLine': expected.length,
+              'content': '${expected.last}\n$feature',
+            });
+          }
+          return call('append', {'path': 'app.js', 'content': feature});
+        }
+        return [LlmTextDelta('Готово'), LlmFinish('stop')];
+      });
+      await run(
+        SessionRunner(root: root.path, store: store, config: config, client: client),
+        'Добавь функцию $turn в файл app.js',
+      );
+      expected.add(feature);
+      expect(await file.readAsString(), expected.join('\n'));
+    }
+    session = await store.create();
+    final client = ScriptClient((_) => [LlmTextDelta('hello'), LlmFinish('stop')]);
+    await run(
+      SessionRunner(root: root.path, store: store, config: config, client: client),
+      'Привет',
+    );
+    expect(client.requests.single.messages.last.text, 'Привет');
+  });
+
+  test('a missed edit reads live code once and recovers with an exact anchor', () async {
+    final file = File('${root.path}/app.js');
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final step = client.requests.length;
+      if (step == 2 || step == 5) {
+        return [LlmTextDelta('Готово'), LlmFinish('stop')];
+      }
+      if (step == 4) {
+        expect(request.messages.last.toolName, 'read');
+        expect(request.messages.last.text, contains('human();'));
+      }
+      return [
+        LlmToolCallEvent(LlmToolCall(
+          id: 'miss-$step',
+          name: step == 1 ? 'write' : 'edit',
+          arguments: step == 1
+              ? {'path': 'app.js', 'content': 'init();'}
+              : {
+                  'path': 'app.js',
+                  'oldString': step == 3 ? 'missing();' : 'human();',
+                  'newString': 'human();\nreset();',
+                },
+        )),
+        LlmFinish('tool-calls'),
+      ];
+    });
+    final runner = SessionRunner(
+      root: root.path, store: store, config: config, client: client,
+    );
+    await run(runner, 'Создай файл app.js');
+    await file.writeAsString('init();\nhuman();');
+    await run(runner, 'Добавь сброс в app.js');
+    expect(await file.readAsString(), 'init();\nhuman();\nreset();');
+    expect(client.requests, hasLength(5));
+  });
+
+  test('explicit read loads current session files before asking the model', () async {
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      if (client.requests.length == 1) {
+        return [
+          for (final name in ['index.html', 'app.js'])
+            LlmToolCallEvent(LlmToolCall(
+              id: name, name: 'write', arguments: {'path': name, 'content': 'old'},
+            )),
+          LlmFinish('tool-calls'),
+        ];
+      }
+      return [LlmTextDelta('Готово'), LlmFinish('stop')];
+    });
+    final runner = SessionRunner(
+      root: root.path, store: store, config: config, client: client,
+    );
+    await run(runner, 'Создай файлы');
+    await File('${root.path}/app.js').writeAsString('fresh code');
+    await run(runner, 'Прочитай index.html и app.js. Как они связаны?');
+    final results = client.requests.last.messages.where((m) => m.role == 'tool');
+    expect(results.map((m) => m.toolName), ['read', 'read']);
+    expect(results.last.text, contains('fresh code'));
+    await run(runner, 'Прочитай app.js', mode: AgentMode.chat);
+    expect(client.requests.last.messages.last.text, 'Прочитай app.js');
+  });
+
+  test('nested edit restores uniform indentation and rejects ambiguity', () async {
+    final file = File('${root.path}/app.js');
+    const before = '  function draw() {\r\n    shelf();\r\n  }';
+    const after = '  function draw() {\r\n    shelf();\r\n    door();\r\n  }';
+    const input = {
+      'path': 'app.js',
+      'oldString': 'function draw() {\n  shelf();\n}',
+      'newString': 'function draw() {\n  shelf();\n  door();\n}',
+    };
+    final edit = defaultTools().singleWhere((tool) => tool.name == 'edit');
+    final context = ToolContext(root: root.path, sessionId: 's', callId: 'c');
+    await file.writeAsString('start();\r\n$before\r\nend();');
+    await edit.execute(input, context);
+    expect(await file.readAsString(), 'start();\r\n$after\r\nend();');
+    await file.writeAsString('$before\r\n$before');
+    await expectLater(edit.execute(input, context), throwsA(isA<ToolFailure>()));
+    expect(await file.readAsString(), '$before\r\n$before');
+  });
+
+  test('whole-file edit cannot bypass protection for earlier work', () async {
+    const source = 'body {}\nmain {}';
+    final file = await File('${root.path}/style.css').writeAsString('$source\n');
+    final tools = {for (final t in defaultTools()) t.name: t};
+    final result = await tools['read']!.execute(
+      {'path': 'style.css'},
+      ToolContext(root: root.path, sessionId: 's', callId: 'r'),
+    );
+    final context = ToolContext(
+      root: root.path, sessionId: 's', callId: 'e',
+      preserveExisting: true,
+      lastRead: result.metadata['readWindow'] as ReadWindow,
+    );
+    await expectLater(tools['edit']!.execute({
+      'path': 'style.css', 'oldString': source, 'newString': 'button {}',
+    }, context), throwsA(isA<ToolFailure>()));
+    await expectLater(tools['edit_lines']!.execute({
+      'path': 'style.css', 'startLine': 1, 'endLine': 2, 'content': 'button {}',
+    }, context), throwsA(isA<ToolFailure>()));
+    expect(await file.readAsString(), '$source\n');
+    await tools['edit']!.execute({
+      'path': 'style.css', 'oldString': 'main {}', 'newString': 'main { color: red }',
+    }, context);
+    expect(await file.readAsString(), 'body {}\nmain { color: red }\n');
+  });
+
+  test('edit_lines only accepts fresh visible lines and preserves BOM and CRLF', () async {
+    final file = File('${root.path}/app.js');
+    await file.writeAsString('\uFEFFa\r\nb\r\nc');
+    final read = defaultTools().singleWhere((t) => t.name == 'read');
+    final edit = defaultTools().singleWhere((t) => t.name == 'edit_lines');
+    final result = await read.execute(
+      {'path': 'app.js', 'offset': 2, 'limit': 1},
+      ToolContext(root: root.path, sessionId: 's', callId: 'r'),
+    );
+    final context = ToolContext(
+      root: root.path, sessionId: 's', callId: 'e',
+      lastRead: result.metadata['readWindow'] as ReadWindow,
+    );
+    const input = {
+      'path': 'app.js', 'startLine': 2, 'endLine': 2, 'content': 'x\ny',
+    };
+    await expectLater(
+      edit.execute({...input, 'startLine': 1}, context),
+      throwsA(isA<ToolFailure>()),
+    );
+    await edit.execute(input, context);
+    expect(await file.readAsBytes(), [239, 187, 191, ...'a\r\nx\r\ny\r\nc'.codeUnits]);
+    await file.writeAsString('a\r\nmanual\r\nc');
+    await expectLater(edit.execute(input, context), throwsA(isA<ToolFailure>()));
+    expect(await file.readAsString(), 'a\r\nmanual\r\nc');
+  });
+
+  test('relative project roots resolve against the process cwd', () async {
+    final relativeRoot = 'build/agent-relative-root';
+    final dir = Directory(relativeRoot);
+    if (await dir.exists()) await dir.delete(recursive: true);
+    await dir.create(recursive: true);
+    addTearDown(() async {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    });
+    await File('$relativeRoot/hello.txt').writeAsString('ok');
+    final context = ToolContext(
+      root: relativeRoot,
+      sessionId: 's',
+      callId: 'rel',
+    );
+    final read = defaultTools().singleWhere((tool) => tool.name == 'read');
+    final glob = defaultTools().singleWhere((tool) => tool.name == 'glob');
+    final listed = await read.execute({'path': 'hello.txt'}, context);
+    expect(listed.content, contains('ok'));
+    final found = await glob.execute({'pattern': '*.txt'}, context);
+    expect(found.content, contains('hello.txt'));
+    expect(context.resolve('hello.txt').absolute, startsWith('/'));
+    expect(context.resolve('hello.txt').inside, isTrue);
+  });
+
+  test('replaceAll rejects newline anchors and failed edits show the file', () async {
+    final file = File('${root.path}/notes.cs');
+    await file.writeAsString('one\ntwo\nthree\n');
+    final edit = defaultTools().singleWhere((tool) => tool.name == 'edit');
+    final context = ToolContext(root: root.path, sessionId: 's', callId: 'e');
+    await expectLater(
+      edit.execute({
+        'path': 'notes.cs',
+        'oldString': '\n',
+        'newString': '\nNOTE\n',
+        'replaceAll': true,
+      }, context),
+      throwsA(isA<ToolFailure>()),
+    );
+    expect(await file.readAsString(), 'one\ntwo\nthree\n');
+    try {
+      await edit.execute({
+        'path': 'notes.cs',
+        'oldString': 'missing fragment',
+        'newString': 'two',
+      }, context);
+      fail('expected a missing-fragment error');
+    } on ToolFailure catch (error) {
+      expect(error.message, contains('Current contents of notes.cs'));
+      expect(error.message, contains('two'));
+    }
+  });
+
+  test('write can repair a previously modified file after a fresh read', () async {
+    final file = File('${root.path}/app.js');
+    await file.writeAsString('broken\n');
+    final tools = {for (final t in defaultTools()) t.name: t};
+    final read = await tools['read']!.execute(
+      {'path': 'app.js'},
+      ToolContext(root: root.path, sessionId: 's', callId: 'r'),
+    );
+    await tools['write']!.execute(
+      {'path': 'app.js', 'content': 'fixed\n'},
+      ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'w',
+        preserveExisting: true,
+        lastRead: read.metadata['readWindow'] as ReadWindow,
+      ),
+    );
+    expect(await file.readAsString(), 'fixed\n');
+  });
+
+  test('edit_lines reports the real file length and shell ignores a missing workdir', () async {
+    final file = File('${root.path}/Program.cs');
+    await file.writeAsString('one\ntwo\nthree\n');
+    final tools = {for (final t in defaultTools()) t.name: t};
+    final read = await tools['read']!.execute(
+      {'path': 'Program.cs'},
+      ToolContext(root: root.path, sessionId: 's', callId: 'r'),
+    );
+    try {
+      await tools['edit_lines']!.execute(
+        {
+          'path': 'Program.cs',
+          'startLine': 2,
+          'endLine': 6,
+          'content': 'two',
+        },
+        ToolContext(
+          root: root.path,
+          sessionId: 's',
+          callId: 'e',
+          lastRead: read.metadata['readWindow'] as ReadWindow,
+        ),
+      );
+      fail('expected an out-of-range error');
+    } on ToolFailure catch (error) {
+      expect(error.message, contains('has 3 lines'));
+    }
+    final shell = await tools['shell']!.execute(
+      {
+        'command': 'pwd',
+        'workdir': '/Users/username/project',
+      },
+      ToolContext(root: root.path, sessionId: 's', callId: 'sh'),
+    );
+    expect(shell.content, contains('Ignored workdir'));
+    expect(shell.content, contains(root.path));
+  });
+
+  test('append preserves CRLF and ignores a repeated suffix', () async {
+    final file = await File('${root.path}/style.css').writeAsString('a {}\r\n');
+    final tool = defaultTools().singleWhere((tool) => tool.name == 'append');
+    final context = ToolContext(root: root.path, sessionId: 's', callId: 'c');
+    for (var i = 0; i < 2; i++) {
+      await tool.execute({'path': 'style.css', 'content': 'b {}\nc {}'}, context);
+    }
+    expect(await file.readAsString(), 'a {}\r\nb {}\r\nc {}');
+    for (final path in ['../escape.txt', 'missing.txt']) {
+      await expectLater(
+        tool.execute({'path': path, 'content': 'no'}, context),
+        throwsA(isA<ToolFailure>()),
+      );
+    }
+    expect(await File('${root.path}/missing.txt').exists(), isFalse);
+  });
+
   test('stop during prompt persistence never starts the provider', () async {
     final client = ScriptClient((_) => [LlmFinish('stop')]);
     final runner = SessionRunner(
@@ -143,6 +524,73 @@ void main() {
   const createRequest = 'Создай файл helloworld.txt с текстом привет мир';
   const textWrite =
       '{"name":"write","arguments":{"path":"helloworld.txt","content":"привет мир"}}';
+
+  for (final request in [
+    'Создай текстовый файл со случайным именем и запиши в него "Hello world"',
+    'Создай файл с рандомным названием и напиши туда Hello world',
+    'Create a text file with a random name containing "Hello world"',
+    createRequest,
+  ]) {
+    test('verify creation despite a prose-only reply: $request', () async {
+      final client = ScriptClient(
+        (_) => [LlmTextDelta('Successfully created a file.'), LlmFinish('stop')],
+      );
+      await run(
+        SessionRunner(root: root.path, config: config, store: store, client: client),
+        request,
+      );
+      final files = root.listSync().whereType<File>().where(
+        (file) => file.path.endsWith('.txt'),
+      );
+      final file = files.single;
+      expect(await file.readAsString(), request == createRequest ? 'привет мир' : 'Hello world');
+      expect(client.requests, hasLength(1));
+      expect(session.messages.last.toJson().toString(), contains(file.uri.pathSegments.last));
+      expect(session.messages.last.toJson().toString(), isNot(contains('Successfully created')));
+    });
+  }
+
+  test('prose recovery leaves an existing file intact', () async {
+    final file = await File('${root.path}/helloworld.txt').writeAsString('original');
+    final client = ScriptClient(
+      (_) => [LlmTextDelta('Successfully created a file.'), LlmFinish('stop')],
+    );
+    await run(
+      SessionRunner(root: root.path, config: config, store: store, client: client),
+      createRequest,
+    );
+    expect(await file.readAsString(), 'original');
+    expect(session.messages.map((m) => m.toJson()).toString(), isNot(contains('Successfully created')));
+  });
+
+  test('native write and edit preserve code beyond 4096 characters', () async {
+    final original = 'print(1)\n' * 600;
+    final updated = '${original}print(2)\n';
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final step = client.requests.length;
+      if (step > 2) return [LlmTextDelta('Готово'), LlmFinish('stop')];
+      return [
+        LlmToolCallEvent(
+          LlmToolCall(
+            id: 'large-$step',
+            name: step == 1 ? 'write' : 'edit',
+            arguments: {
+              'path': 'large.py',
+              if (step == 1) 'content': original,
+              if (step == 2) ...{'oldString': original, 'newString': updated},
+            },
+          ),
+        ),
+        LlmFinish('tool-calls'),
+      ];
+    });
+    await run(
+      SessionRunner(root: root.path, config: config, store: store, client: client),
+      'Напиши и доработай large.py',
+    );
+    expect(await File('${root.path}/large.py').readAsString(), updated);
+  });
 
   test('bare write JSON creates the requested file through the tool', () async {
     late ScriptClient client;
