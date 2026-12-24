@@ -570,6 +570,30 @@ void main() {
     expect('MapPost("/notes"'.allMatches(deduped), hasLength(1));
     expect(deduped, contains('Save();'));
     expect(deduped, contains('app.Run();'));
+    final rewritten = withRun.replaceFirst(
+      'notes.Add(note);',
+      'notes.Add(note);\n  Save();',
+    );
+    await file.writeAsString(withRun);
+    final whole = await tools['read']!.execute(
+      {'path': 'Program.cs'},
+      ToolContext(root: root.path, sessionId: 's', callId: 'whole-read'),
+    );
+    await tools['edit']!.execute(
+      {
+        'path': 'Program.cs',
+        'oldString': withRun,
+        'newString': rewritten,
+      },
+      ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'whole',
+        preserveExisting: true,
+        lastRead: whole.metadata['readWindow'] as ReadWindow,
+      ),
+    );
+    expect(await file.readAsString(), rewritten);
     await file.writeAsString(withRun);
     final read = await tools['read']!.execute(
       {'path': 'Program.cs'},
@@ -741,6 +765,33 @@ void main() {
       expect(session.messages.last.toJson().toString(), isNot(contains('Successfully created')));
     });
   }
+
+  test('text tool call JSON runs when native tool_calls are missing', () async {
+    await File('${root.path}/hello.txt').writeAsString('from disk');
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      if (client.requests.length == 1) {
+        return [
+          LlmTextDelta(
+            '{"name":"read","arguments":{"path":"hello.txt"}} </tool_call>',
+          ),
+          LlmFinish('stop'),
+        ];
+      }
+      return [LlmTextDelta('Прочитано.'), LlmFinish('stop')];
+    });
+    await run(
+      SessionRunner(root: root.path, store: store, config: config, client: client),
+      'Прочитай hello.txt',
+    );
+    expect(client.requests, hasLength(2));
+    expect(
+      client.requests.last.messages.any(
+        (message) => message.role == 'tool' && message.text.contains('from disk'),
+      ),
+      isTrue,
+    );
+  });
 
   test('prose recovery leaves an existing file intact', () async {
     final file = await File('${root.path}/helloworld.txt').writeAsString('original');

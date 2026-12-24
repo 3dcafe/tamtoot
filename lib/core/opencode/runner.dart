@@ -133,6 +133,67 @@ class RetryPolicy {
   }
 }
 
+LlmToolCall? _parseTextToolCall(String text, Set<String> allowed, String id) {
+  final Object? data;
+  try {
+    data = jsonDecode(text);
+  } on FormatException {
+    return null;
+  }
+  if (data is! Map) return null;
+  final function = data['function'];
+  final name = '${data['name'] ?? (function is Map ? function['name'] : '')}';
+  if (!allowed.contains(name)) return null;
+  var args = data['arguments'] ?? data['parameters'];
+  if (args == null && function is Map) args = function['arguments'];
+  if (args is String) {
+    try {
+      args = jsonDecode(args);
+    } on FormatException {
+      return null;
+    }
+  }
+  if (args is! Map) return null;
+  return LlmToolCall(
+    id: id,
+    name: name,
+    arguments: Map<String, dynamic>.from(args),
+  );
+}
+
+// Some local models print a tool call as text instead of a native tool_calls field.
+List<LlmToolCall> _textToolCalls(
+  String text,
+  Set<String> allowed,
+  String Function() nextId,
+) {
+  final calls = <LlmToolCall>[];
+  final tagged = RegExp(
+    r'<tool_call>\s*([\s\S]*?)\s*</tool_call>',
+    caseSensitive: false,
+  );
+  final taggedChunks = [
+    for (final match in tagged.allMatches(text)) match.group(1)!.trim(),
+  ];
+  final chunks = [...taggedChunks];
+  if (chunks.isEmpty) {
+    final trimmed = text
+        .replaceAll(RegExp(r'</?tool_call>', caseSensitive: false), '')
+        .trim();
+    if (trimmed.startsWith('{') && trimmed.contains('"name"')) {
+      chunks.add(trimmed);
+    }
+  }
+  for (final chunk in chunks) {
+    final call = _parseTextToolCall(chunk, allowed, nextId());
+    if (call == null) continue;
+    // Bare write JSON still goes through the stricter create-only recovery.
+    if (call.name == 'write' && taggedChunks.isEmpty) continue;
+    calls.add(call);
+  }
+  return calls;
+}
+
 // Some local models emit a bare JSON object instead of a native tool call.
 // Only recover explicit file requests. Never interpret prose or shell commands.
 LlmToolCall? _textWrite(String text, String task, String id) {
@@ -354,7 +415,7 @@ class SessionRunner {
     final implementation = mode == AgentMode.agent &&
         activeTools.any((tool) => tool.name == 'edit' || tool.name == 'write') &&
         RegExp(
-          r'начать писать|напиши|добавь|реализуй|доработай|исправь|implement\b|create\b',
+          r'начать писать|напиши|добавь|реализуй|доработай|исправь|создай|сохраняй|подключи|включи|обнови|implement\b|create\b|update\b',
           caseSensitive: false,
         ).hasMatch(requestText);
     var reminded = false;
@@ -635,12 +696,30 @@ class SessionRunner {
         var literal = false;
         if (mode == AgentMode.agent &&
             !maxStepsEntered &&
+            calls.isEmpty &&
+            finish == 'stop' &&
+            textPart != null) {
+          final recovered = _textToolCalls(
+            textPart!.text,
+            {for (final tool in activeTools) tool.name},
+            _newId,
+          );
+          if (recovered.isNotEmpty) {
+            assistant.parts.remove(textPart);
+            calls.addAll(recovered);
+            finish = 'tool-calls';
+          }
+        }
+        if (mode == AgentMode.agent &&
+            !maxStepsEntered &&
             !changed &&
             calls.isEmpty &&
             finish == 'stop' &&
             textPart != null &&
             activeTools.any((tool) => tool.name == 'write')) {
-          final reply = textPart!.text;
+          final reply = textPart!.text
+              .replaceAll(RegExp(r'</?tool_call>', caseSensitive: false), '')
+              .trim();
           var recovered = _textWrite(reply, task, _newId());
           if (recovered == null && actions == 0 &&
               !reply.contains('{') && !reply.contains('```')) {
@@ -768,6 +847,14 @@ class SessionRunner {
             refocus();
             await store.persist(session);
             continue;
+          }
+          if (implementation && !changed && reminded && !maxStepsEntered) {
+            _appendError(
+              session,
+              'No project file was changed. Edit or create the required files before finishing.',
+            );
+            await store.persist(session);
+            return;
           }
           final askedCheck = RegExp(
             r'собери|провер|dotnet build|flutter analyze|flutter test|\bbuild\b',

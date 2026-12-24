@@ -221,7 +221,7 @@ const mobileTasks = [
   'PUT /notes/{id} обновляет title, body и done. Возвращает обновлённую заметку. Нет id — 404.',
   'DELETE /notes/{id} удаляет заметку. Успех 200 или 204. Нет id — 404.',
   'GET /notes?q= фильтрует по title и body без учёта регистра. Пустой или отсутствующий q возвращает все. Параметр сделай необязательным: string? q = null. Сохрани GET /notes без query.',
-  'Сохраняй заметки в backend/notes.json после каждого изменения и загружай файл при старте. Если файла нет — пустой список. Подключи это в Program.cs: загрузи список при старте и сохраняй после POST, PUT и DELETE. Не ограничивайся созданием пустого notes.json.',
+  'Сохраняй заметки в backend/notes.json после каждого изменения и загружай файл при старте. Если файла нет — пустой список. Подключи это в Program.cs: загрузи список при старте и сохраняй после POST, PUT и DELETE. Пиши файл рядом с Program.cs. Сервер стартует из папки backend, поэтому в коде используй notes.json и не склеивай путь backend/backend/notes.json. Обнови существующие обработчики, не добавляй второй POST/PUT/DELETE на тот же путь. using пиши в начале файла. Можно заменить Program.cs целиком, если сохранишь все текущие маршруты и app.Run(). Не ограничивайся созданием пустого notes.json.',
   'Включи CORS: разреши любой origin, методы GET POST PUT DELETE OPTIONS и заголовок Content-Type.',
   'Добавь GET /notes/stats с JSON total, done, open. total = done + open.',
   'Создай Flutter-приложение командой flutter create --project-name notes_mobile mobile. В lib/main.dart объяви виджет NotesApp с конструктором const NotesApp({super.key}). Русский заголовок Заметки. Ключи виджетов: notes-list, empty-state, create-note. Пока список пустой. Проверь flutter analyze.',

@@ -605,10 +605,15 @@ void _guardWholeEdit(
   }
   final original = source.trim();
   if (original.contains('\n') && !replacement.contains(original)) {
-    throw const ToolFailure(
-      'Preserved the previously modified file. This edit replaces every line. '
-      'Change a smaller range or append only the new lines.',
-    );
+    final keepsRoutes = _httpRoute.hasMatch(source) &&
+        _lostRoute(source, replacement) == null &&
+        !_lostRun(source, replacement);
+    if (!keepsRoutes) {
+      throw const ToolFailure(
+        'Preserved the previously modified file. This edit replaces every line. '
+        'Change a smaller range or append only the new lines.',
+      );
+    }
   }
 }
 
