@@ -115,7 +115,7 @@ class LlmFinish extends LlmEvent {
 class ProviderConfig {
   static const contextChoices = [8192, 16384, 32768, 65536, 131072];
   static const outputChoices = [4096, 8192, 16384, 32768];
-  static const defaultContextTokens = 16384;
+  static const defaultContextTokens = 32768;
   static const defaultOutputTokens = 4096;
   static const defaultTimeoutSeconds = 600;
 

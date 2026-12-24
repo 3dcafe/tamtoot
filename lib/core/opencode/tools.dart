@@ -370,6 +370,106 @@ Future<void> _checkExistingFile(ToolContext context, File file, String path) asy
   }
 }
 
+final _httpRoute = RegExp(
+  r'''(?:app\.)?Map(Get|Post|Put|Delete)\(\s*["']([^"']+)["']''',
+);
+
+String? _lostRoute(String before, String after) {
+  String key(RegExpMatch match) =>
+      '${match.group(1)!.toUpperCase()} ${match.group(2)}';
+  final kept = {for (final match in _httpRoute.allMatches(after)) key(match)};
+  for (final match in _httpRoute.allMatches(before)) {
+    final route = key(match);
+    if (!kept.contains(route)) return route;
+  }
+  return null;
+}
+
+bool _lostRun(String before, String after) =>
+    before.contains('app.Run(') && !after.contains('app.Run(');
+
+int _braceDepth(String source, int end) {
+  var depth = 0;
+  var quote = 0;
+  for (var i = 0; i < end && i < source.length; i++) {
+    final ch = source[i];
+    if (quote != 0) {
+      if (ch == '\\') {
+        i++;
+        continue;
+      }
+      if (ch.codeUnitAt(0) == quote) quote = 0;
+      continue;
+    }
+    if (ch == "'" || ch == '"') {
+      quote = ch.codeUnitAt(0);
+    } else if (ch == '{') {
+      depth++;
+    } else if (ch == '}') {
+      depth--;
+    }
+  }
+  return depth;
+}
+
+int _safeInsertIndex(String source, int end) {
+  var index = end.clamp(0, source.length);
+  var depth = _braceDepth(source, index);
+  while (index < source.length && depth > 0) {
+    final ch = source[index];
+    if (ch == '{') depth++;
+    if (ch == '}') depth--;
+    index++;
+  }
+  while (index < source.length &&
+      (source[index] == ')' ||
+          source[index] == ';' ||
+          source[index] == ' ' ||
+          source[index] == '\t')) {
+    index++;
+  }
+  if (index < source.length && source[index] == '\r') index++;
+  if (index < source.length && source[index] == '\n') index++;
+  final run = source.indexOf('app.Run(');
+  if (run >= 0 && index > run) return run;
+  return index;
+}
+
+String _insertKeepingOriginal(String source, int at, String addition) {
+  var extra = addition;
+  if (extra.isEmpty) return source;
+  if (at > 0 && !source.substring(0, at).endsWith('\n') && !extra.startsWith('\n')) {
+    extra = '\n$extra';
+  }
+  if (!extra.endsWith('\n')) extra = '$extra\n';
+  return source.replaceRange(at, at, extra);
+}
+
+String _keepPreservedRoutes(
+  ToolContext context,
+  String before,
+  String after,
+  String Function() insert,
+) {
+  if (!context.preserveExisting) return after;
+  if (_lostRoute(before, after) == null && !_lostRun(before, after)) return after;
+  final inserted = insert();
+  if (_lostRoute(before, inserted) == null && !_lostRun(before, inserted)) {
+    return inserted;
+  }
+  final route = _lostRoute(before, after);
+  throw ToolFailure(
+    route == null
+        ? 'Preserved app.Run(). Insert the new handler before app.Run().'
+        : 'Preserved existing route $route. Insert the new handler without removing previous routes. '
+            'Keep the original lines in the replacement and add the new code after them.',
+  );
+}
+
+void _guardPreservedRoutes(ToolContext context, String before, String after) {
+  _keepPreservedRoutes(context, before, after, () => after);
+}
+
 void _guardWholeEdit(
   ToolContext context, String source, int start, int end, String replacement,
 ) {
@@ -390,7 +490,8 @@ Tool _editLines() => Tool(
   name: 'edit_lines',
   description: 'Replace a small inclusive range of numbered lines from the '
       'last read in this turn. Use when copying oldString is difficult. '
-      'Preserve indentation. Include the original line to insert after it.',
+      'Preserve indentation. To insert, include the original lines and add '
+      'the new code after them.',
   parameters: _object({
     'path': {'type': 'string'},
     'startLine': {'type': 'integer', 'minimum': 1},
@@ -439,7 +540,11 @@ Tool _editLines() => Tool(
     }
     if (old == replacement) return ToolResult('No change in $path.');
     _guardWholeEdit(context, text, from, from + old.length, replacement);
-    final output = text.replaceRange(from, from + old.length, replacement);
+    var output = text.replaceRange(from, from + old.length, replacement);
+    output = _keepPreservedRoutes(context, text, output, () {
+      final at = _safeInsertIndex(text, from + old.length);
+      return _insertKeepingOriginal(text, at, replacement);
+    });
     final bom = raw.length >= 3 && raw[0] == 239 && raw[1] == 187 && raw[2] == 191;
     context.checkActive();
     await file.writeAsBytes([if (bom) ...raw.take(3), ...utf8.encode(output)]);
@@ -530,6 +635,9 @@ Tool _write() => Tool(
         'After reading the file in this turn, write may replace it.',
       );
     }
+    if (existed) {
+      _guardPreservedRoutes(context, await file.readAsString(), content);
+    }
     try {
       context.checkActive();
       await file.parent.create(recursive: true);
@@ -573,7 +681,11 @@ List<_Match> _findOccurrences(String content, String search) {
   return result;
 }
 
-List<_Match> _findLineOccurrences(String content, String search) {
+List<_Match> _findLineOccurrences(
+  String content,
+  String search, {
+  bool ignoreIndent = false,
+}) {
   final trailingNewline = search.endsWith('\n');
   final expected = search.split('\n');
   if (trailingNewline) expected.removeLast();
@@ -597,8 +709,9 @@ List<_Match> _findLineOccurrences(String content, String search) {
     final actual = lines.sublist(index, index + expected.length);
     var ok = true;
     for (var i = 0; i < expected.length; i++) {
-      if (_normalizeForMatch(actual[i].text.trimRight()) !=
-          _normalizeForMatch(expected[i].trimRight())) {
+      final actualLine = ignoreIndent ? actual[i].text.trim() : actual[i].text.trimRight();
+      final expectedLine = ignoreIndent ? expected[i].trim() : expected[i].trimRight();
+      if (_normalizeForMatch(actualLine) != _normalizeForMatch(expectedLine)) {
         ok = false;
         break;
       }
@@ -775,6 +888,9 @@ _matchView(String source, String oldString, String newString) {
       replacement = nested.replacement;
     }
   }
+  if (tier.isEmpty) {
+    tier = _findLineOccurrences(view, search, ignoreIndent: true);
+  }
   return (
     matches: [
       for (final match in tier)
@@ -834,8 +950,8 @@ Tool _edit() => Tool(
     if (oldString == newString) {
       throw const ToolFailure(
         'No changes to apply: oldString and newString are identical. '
-        'Do not repeat this call. For additions at EOF use append with only '
-        'the new lines. Otherwise use read and edit_lines.',
+        'To insert, keep oldString and put the new code after it in newString. '
+        'For additions at EOF use append with only the new lines.',
         needsFreshRead: true,
       );
     }
@@ -909,6 +1025,14 @@ Tool _edit() => Tool(
     for (final match in targets.reversed) {
       replaced = replaced.replaceRange(match.start, match.end, replace(match));
     }
+    replaced = _keepPreservedRoutes(context, source, replaced, () {
+      var inserted = source;
+      for (final match in targets.reversed) {
+        final at = _safeInsertIndex(inserted, match.end);
+        inserted = _insertKeepingOriginal(inserted, at, replace(match));
+      }
+      return inserted;
+    });
     if (replaced == source) {
       throw ToolFailure(
         endingsOnly

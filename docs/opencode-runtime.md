@@ -22,7 +22,7 @@ Save project configuration in `.tamtoot/opencode.json` (or use model settings):
 
 Use the server base URL, without `/api/tags`. No token is needed for an
 unauthenticated local server. Ollama requests retain UTF-8 encoding and native
-`/api/chat` streaming. The runtime requests a 16,384-token context and limits
+`/api/chat` streaming. The runtime requests a 32,768-token context and limits
 individual responses to 4,096 tokens.
 
 ## Agent and Chat
@@ -46,7 +46,7 @@ is accurate. Model-generated reasoning and diagnostic messages are not replayed
 as conversation context.
 
 The runtime caps a turn at 40 actions/steps, rejects a third identical read of
-an unchanged file range, stops after three consecutive tool errors, and bounds
+an unchanged file range, stops after five consecutive tool errors, and bounds
 each tool result to 24,000 characters. Empty responses are reported explicitly.
 These bounds do not replace a full context-compaction implementation.
 

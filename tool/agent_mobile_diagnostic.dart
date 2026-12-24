@@ -34,6 +34,13 @@ Future<void> main(List<String> args) async {
       }
       await _copyProject(snapshot, root);
     }
+    await for (final entity in root.list()) {
+      final name = entity.path.split(Platform.pathSeparator).last;
+      final match = RegExp(r'^step-(\d+)$').firstMatch(name);
+      if (match != null && int.parse(match.group(1)!) > iteration) {
+        await entity.delete(recursive: true);
+      }
+    }
     stdout.writeln('Resumed $iteration steps from ${root.path}');
   } else {
     root = await Directory('build/mobile-notes').create(recursive: true).then((
@@ -85,14 +92,31 @@ Future<void> main(List<String> args) async {
     );
   }
 
+  Future<void> restoreLastPass() async {
+    if (iteration > 0) {
+      final snapshot = Directory('${root.path}/step-$iteration');
+      if (!await snapshot.exists()) return;
+      await for (final entity in root.list()) {
+        final name = entity.path.split(Platform.pathSeparator).last;
+        if (name.startsWith('step-') || name == '.tamtoot') continue;
+        await entity.delete(recursive: true);
+      }
+      await _copyProject(snapshot, root);
+      return;
+    }
+    await for (final entity in root.list()) {
+      final name = entity.path.split(Platform.pathSeparator).last;
+      if (name.startsWith('step-') || name == '.tamtoot') continue;
+      await entity.delete(recursive: true);
+    }
+  }
+
   Future<String> verify(int step) async {
-    final snapshot = Directory('${root.path}/step-$step');
-    if (await snapshot.exists()) await snapshot.delete(recursive: true);
-    await snapshot.create();
-    await _copyProject(root, snapshot);
+    final stale = Directory('${root.path}/step-$step');
+    if (await stale.exists()) await stale.delete(recursive: true);
     final result = await Process.run(
       'python3',
-      ['tool/check_mobile.py', root.path, '--step', '$step'],
+      ['tool/check_mobile.py', root.path, '--step', '$step', '--live'],
       workingDirectory: Directory.current.path,
       environment: {...Platform.environment, 'PATH': pathEnv},
     );
@@ -101,7 +125,14 @@ Future<void> main(List<String> args) async {
       throw StateError('Checker unavailable: $report');
     }
     final lines = report.split('\n').where((line) => line.trim().isNotEmpty);
-    return lines.isEmpty ? report : lines.last;
+    final last = lines.isEmpty ? report : lines.last;
+    if (last == '$step: PASS') {
+      final snapshot = Directory('${root.path}/step-$step');
+      if (await snapshot.exists()) await snapshot.delete(recursive: true);
+      await snapshot.create();
+      await _copyProject(root, snapshot);
+    }
+    return last;
   }
 
   for (final task in mobileTasks.skip(iteration)) {
@@ -120,7 +151,7 @@ Future<void> main(List<String> args) async {
         'Для правки бери короткий уникальный фрагмент. Не ставь replaceAll на перевод строки. '
         'Не удаляй app.Run() из backend/Program.cs. Типы C# объявляй только после app.Run(). Не указывай выдуманный workdir. '
         'Проверь сборку через shell: dotnet build для backend, flutter analyze для mobile. '
-        'Отвечай кратко по-русски. $feedback',
+        'Ответь одним-двумя короткими предложениями. $feedback',
       );
       while (runner.isBusy(session.id)) {
         if (timer.elapsed.inMinutes >= 8) {
@@ -129,18 +160,24 @@ Future<void> main(List<String> args) async {
         }
         await Future<void>.delayed(const Duration(milliseconds: 150));
       }
-      stdout.writeln(
-        '${timer.elapsed} ${session.messages.last.parts.whereType<TextPart>().map((p) => p.text).join()}',
-      );
+      final reply = session.messages.reversed
+          .where((message) => message.role == 'assistant')
+          .expand((message) => message.parts.whereType<TextPart>())
+          .map((part) => part.text)
+          .where((text) => text.trim().isNotEmpty)
+          .firstOrNull;
+      stdout.writeln('${timer.elapsed} ${reply ?? ''}');
       final report = await verify(iteration + 1);
       stdout.writeln(report);
       if (report == '${iteration + 1}: PASS') break;
       if (attempt == 3) {
+        await restoreLastPass();
         stderr.writeln(report);
         exit(1);
       }
+      await restoreLastPass();
       feedback =
-          'Независимая проверка не прошла: $report. Прочитай текущие файлы и исправь только ошибки, не удаляя уже работающие функции.';
+          'Независимая проверка не прошла: $report. Файлы возвращены к последней успешной версии. Прочитай их заново и добавь только недостающее. Не чини уже откатанный код и не ломай рабочие обработчики.';
     }
     iteration++;
   }
@@ -182,8 +219,8 @@ const mobileTasks = [
   'GET /notes/{id} возвращает заметку. Если id нет — 404.',
   'PUT /notes/{id} обновляет title, body и done. Возвращает обновлённую заметку. Нет id — 404.',
   'DELETE /notes/{id} удаляет заметку. Успех 200 или 204. Нет id — 404.',
-  'GET /notes?q= фильтрует по title и body без учёта регистра. Пустой q возвращает все.',
-  'Сохраняй заметки в backend/notes.json после каждого изменения и загружай файл при старте. Если файла нет — пустой список.',
+  'GET /notes?q= фильтрует по title и body без учёта регистра. Пустой или отсутствующий q возвращает все. Параметр сделай необязательным: string? q = null. Сохрани GET /notes без query.',
+  'Сохраняй заметки в backend/notes.json после каждого изменения и загружай файл при старте. Если файла нет — пустой список. Подключи это в Program.cs: загрузи список при старте и сохраняй после POST, PUT и DELETE. Не ограничивайся созданием пустого notes.json.',
   'Включи CORS: разреши любой origin, методы GET POST PUT DELETE OPTIONS и заголовок Content-Type.',
   'Добавь GET /notes/stats с JSON total, done, open. total = done + open.',
   'Создай Flutter-приложение командой flutter create --project-name notes_mobile mobile. В lib/main.dart объяви виджет NotesApp с конструктором const NotesApp({super.key}). Русский заголовок Заметки. Ключи виджетов: notes-list, empty-state, create-note. Пока список пустой. Проверь flutter analyze.',

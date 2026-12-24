@@ -231,6 +231,20 @@ void main() {
     expect(client.requests, hasLength(5));
   });
 
+  test('assistant replies drop leaked thinking tags', () async {
+    final client = ScriptClient((_) => [
+      LlmTextDelta('<think>plan</think>\nГотово.'),
+      LlmFinish('stop'),
+    ]);
+    await run(
+      SessionRunner(root: root.path, store: store, config: config, client: client),
+      'Привет',
+    );
+    final reply = session.messages.last.parts.whereType<TextPart>().map((p) => p.text).join();
+    expect(reply, 'Готово.');
+    expect(reply, isNot(contains('think')));
+  });
+
   test('explicit read loads current session files before asking the model', () async {
     late ScriptClient client;
     client = ScriptClient((request) {
@@ -354,6 +368,21 @@ void main() {
     expect(context.resolve('hello.txt').inside, isTrue);
   });
 
+  test('edit matches a line when the model uses different indentation', () async {
+    final file = File('${root.path}/Program.cs');
+    await file.writeAsString('\t\tvar notes = new List<Note>();\napp.Run();\n');
+    final edit = defaultTools().singleWhere((tool) => tool.name == 'edit');
+    await edit.execute(
+      {
+        'path': 'Program.cs',
+        'oldString': '    var notes = new List<Note>();',
+        'newString': '    var notes = NoteStorage.LoadNotes();',
+      },
+      ToolContext(root: root.path, sessionId: 's', callId: 'e'),
+    );
+    expect(await file.readAsString(), contains('NoteStorage.LoadNotes()'));
+  });
+
   test('replaceAll rejects newline anchors and failed edits show the file', () async {
     final file = File('${root.path}/notes.cs');
     await file.writeAsString('one\ntwo\nthree\n');
@@ -401,6 +430,92 @@ void main() {
       ),
     );
     expect(await file.readAsString(), 'fixed\n');
+  });
+
+  test('edit preserves an existing HTTP route on a previously modified file', () async {
+    final file = File('${root.path}/Program.cs');
+    await file.writeAsString(
+      'app.MapGet("/health", () => Results.Ok());\napp.Run();\n',
+    );
+    final tools = {for (final t in defaultTools()) t.name: t};
+    await tools['edit']!.execute(
+      {
+        'path': 'Program.cs',
+        'oldString': 'app.MapGet("/health", () => Results.Ok());',
+        'newString': 'app.MapPost("/notes", () => notes);',
+      },
+      ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'e',
+        preserveExisting: true,
+      ),
+    );
+    final inserted = await file.readAsString();
+    expect(inserted, contains('MapGet("/health"'));
+    expect(inserted, contains('MapPost("/notes"'));
+    expect(inserted.indexOf('MapPost("/notes"'), lessThan(inserted.indexOf('app.Run()')));
+    await file.writeAsString(
+      'app.MapPost("/notes", (Note note) => {\n'
+      '  notes.Add(note);\n'
+      '});\n'
+      'app.Run();\n',
+    );
+    await tools['edit']!.execute(
+      {
+        'path': 'Program.cs',
+        'oldString': 'app.MapPost("/notes", (Note note) => {',
+        'newString': 'app.MapPut("/notes/{id}", (string id, Note note) => { return Results.Ok(note); });',
+      },
+      ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'put',
+        preserveExisting: true,
+      ),
+    );
+    final withPut = await file.readAsString();
+    expect(withPut, contains('MapPost("/notes"'));
+    expect(withPut.indexOf('MapPut("/notes/{id}"'), greaterThan(withPut.indexOf('notes.Add(note);')));
+    expect(withPut.indexOf('MapPut("/notes/{id}"'), lessThan(withPut.indexOf('app.Run()')));
+    await tools['edit']!.execute(
+      {
+        'path': 'Program.cs',
+        'oldString': 'app.Run();',
+        'newString': 'app.MapDelete("/notes/{id}", (string id) => Results.NoContent());',
+      },
+      ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'run',
+        preserveExisting: true,
+      ),
+    );
+    final withRun = await file.readAsString();
+    expect(withRun, contains('app.Run();'));
+    expect(withRun.indexOf('MapDelete("/notes/{id}"'), lessThan(withRun.indexOf('app.Run()')));
+    final read = await tools['read']!.execute(
+      {'path': 'Program.cs'},
+      ToolContext(root: root.path, sessionId: 's', callId: 'r'),
+    );
+    try {
+      await tools['write']!.execute(
+        {
+          'path': 'Program.cs',
+          'content': 'app.MapPost("/notes", () => notes);\napp.Run();\n',
+        },
+        ToolContext(
+          root: root.path,
+          sessionId: 's',
+          callId: 'w',
+          preserveExisting: true,
+          lastRead: read.metadata['readWindow'] as ReadWindow,
+        ),
+      );
+      fail('expected a preserved-route error');
+    } on ToolFailure catch (error) {
+      expect(error.message, contains('Preserved existing route'));
+    }
   });
 
   test('edit_lines reports the real file length and shell ignores a missing workdir', () async {

@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 API = "http://127.0.0.1:5088"
 FLUTTER = os.environ.get(
@@ -23,6 +24,8 @@ DOTNET = shutil.which("dotnet") or "/usr/local/share/dotnet/dotnet"
 
 def fail(step: int, message: str) -> None:
     compact = " ".join(str(message).split())
+    if len(compact) > 280:
+        compact = compact[:280] + "…"
     print(f"{step}: FAIL {compact}")
     raise SystemExit(1)
 
@@ -82,11 +85,14 @@ def wait_health(proc: subprocess.Popen, seconds: float = 70) -> None:
     while time.time() < deadline:
         if proc.poll() is not None:
             out = proc.stdout.read() if proc.stdout else ""
+            compact = " ".join(out.split())
+            if "error CS" in compact or "Ошибка сборки" in compact:
+                raise RuntimeError(f"backend build failed: {compact[-800:]}")
             raise RuntimeError(
                 "backend exited "
                 f"{proc.returncode}. Keep app.Run() in Program.cs. "
                 "In C# top-level programs, records and classes must come AFTER app.Run(). "
-                f"Listen on {API}. Output: {out[-1500:]}"
+                f"Listen on {API}. Output: {compact[-800:]}"
             )
         try:
             status, payload = http("GET", "/health")
@@ -99,10 +105,60 @@ def wait_health(proc: subprocess.Popen, seconds: float = 70) -> None:
     raise RuntimeError(f"backend did not become healthy: {last}")
 
 
+def _listener_pids() -> list[int]:
+    result = subprocess.run(
+        ["lsof", "-nP", "-t", f"-iTCP:{API.rsplit(':', 1)[-1]}", "-sTCP:LISTEN"],
+        capture_output=True,
+        text=True,
+    )
+    pids = []
+    for line in result.stdout.split():
+        if line.isdigit():
+            pids.append(int(line))
+    return pids
+
+
+def _command_for(pid: int) -> str:
+    result = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "command="],
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def free_api_port() -> None:
+    leftovers = []
+    for pid in _listener_pids():
+        command = _command_for(pid)
+        if "mobile-notes" in command or "--urls http://127.0.0.1:5088" in command:
+            leftovers.append(pid)
+        elif command:
+            raise RuntimeError(f"{API} is already used by pid {pid}: {command}")
+    for pid in leftovers:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + 3
+    while leftovers and time.time() < deadline:
+        leftovers = [pid for pid in leftovers if _command_for(pid)]
+        if leftovers:
+            time.sleep(0.1)
+    for pid in leftovers:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if _listener_pids():
+        raise RuntimeError(f"{API} is still in use after cleanup")
+
+
 def start_backend(root: Path) -> subprocess.Popen:
     csproj = find_csproj(root)
     if csproj is None:
         raise RuntimeError("backend .csproj not found")
+    free_api_port()
     env = os.environ.copy()
     env["ASPNETCORE_URLS"] = API
     env["DOTNET_NOLOGO"] = "1"
@@ -121,20 +177,37 @@ def start_backend(root: Path) -> subprocess.Popen:
         stderr=subprocess.STDOUT,
         text=True,
         env=env,
+        start_new_session=True,
     )
     wait_health(proc)
+    if proc.poll() is not None:
+        out = proc.stdout.read() if proc.stdout else ""
+        compact = " ".join(out.split())
+        if "error CS" in compact or "Ошибка сборки" in compact:
+            raise RuntimeError(f"backend build failed: {compact[-800:]}")
+        raise RuntimeError(
+            "backend exited "
+            f"{proc.returncode}. Keep app.Run() in Program.cs. Output: {compact[-800:]}"
+        )
     return proc
 
 
 def stop_backend(proc: subprocess.Popen | None) -> None:
     if proc is None:
         return
-    proc.send_signal(signal.SIGTERM)
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     try:
         proc.wait(timeout=8)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            proc.kill()
         proc.wait(timeout=4)
+    free_api_port()
 
 
 def dart_sources(mobile: Path) -> str:
@@ -177,7 +250,11 @@ def check_backend(step: int, root: Path) -> None:
             return
         status, notes = http("GET", "/notes")
         if status != 200 or not isinstance(notes, list):
-            fail(step, f"GET /notes expected list, got {status} {notes}")
+            fail(
+                step,
+                f"GET /notes expected list, got {status} {notes}. "
+                "Keep GET /notes working without query parameters.",
+            )
         if step == 2:
             return
         status, created = http(
@@ -219,7 +296,7 @@ def check_backend(step: int, root: Path) -> None:
             return
         http("POST", "/notes", {"title": "Яблоки", "body": "зелёные", "done": False})
         http("POST", "/notes", {"title": "Мыло", "body": "хозяйственное", "done": False})
-        status, found = http("GET", "/notes?q=ябл")
+        status, found = http("GET", "/notes?q=" + quote("ябл"))
         if status != 200 or not isinstance(found, list):
             fail(step, f"search failed: {status} {found}")
         titles = [item.get("title") for item in found if isinstance(item, dict)]
@@ -240,7 +317,7 @@ def check_backend(step: int, root: Path) -> None:
             fail(step, f"notes.json missing persisted note: {saved}")
         stop_backend(proc)
         proc = start_backend(root)
-        status, restored = http("GET", "/notes?q=ябл")
+        status, restored = http("GET", "/notes?q=" + quote("ябл"))
         titles = [item.get("title") for item in restored if isinstance(item, dict)]
         if titles != ["Яблоки"]:
             fail(step, f"notes did not survive restart: {titles}")
@@ -370,13 +447,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("root")
     parser.add_argument("--step", type=int, required=True)
+    parser.add_argument("--live", action="store_true")
     args = parser.parse_args()
-    root = Path(args.root)
+    root = Path(args.root).resolve()
     step = args.step
     if step < 1 or step > 20:
         raise SystemExit("step must be 1..20")
     snapshot = root / f"step-{step}"
-    target = snapshot if snapshot.exists() else root
+    target = root if args.live or not snapshot.exists() else snapshot
     if step <= 10:
         check_backend(step, target)
     else:
