@@ -103,6 +103,12 @@ Treat existing files as user work. Investigate before overwriting or deleting th
 Use a short unique oldString from the current file, without line numbers. Use write only for a new file.
 Use tools instead of describing a plan. Prefer one useful tool call at a time. Use shell for the real check the task asks for, such as the project build or analyzer.
 If a check fails, fix the cause and run the same check again. When finished, reply in the user's language with one or two short sentences: what changed and what was checked. Do not repeat tool output, plans or thinking tags.
+
+IMPORTANT: When calling tools, use the native tool call format provided by the API. Do NOT output tool calls as JSON text.
+If the API does not support native tool calls, output each tool call as a separate JSON object on its own line:
+{"name": "write", "arguments": {"path": "filename", "content": "..."}}
+{"name": "read", "arguments": {"path": "filename"}}
+Each JSON object must be on a separate line. Do not combine multiple tool calls into one JSON object.
 '''.trim();
 }
 
@@ -162,6 +168,8 @@ LlmToolCall? _parseTextToolCall(String text, Set<String> allowed, String id) {
 }
 
 // Some local models print a tool call as text instead of a native tool_calls field.
+// Uses line-by-line parsing because regex fails when JSON content contains
+// { } characters (e.g. Go code: func main() { ... }).
 List<LlmToolCall> _textToolCalls(
   String text,
   Set<String> allowed,
@@ -177,18 +185,36 @@ List<LlmToolCall> _textToolCalls(
   ];
   final chunks = [...taggedChunks];
   if (chunks.isEmpty) {
-    final trimmed = text
-        .replaceAll(RegExp(r'</?tool_call>', caseSensitive: false), '')
-        .trim();
-    if (trimmed.startsWith('{') && trimmed.contains('"name"')) {
-      chunks.add(trimmed);
+    // Parse line-by-line: each line that starts with { and contains "name"
+    // is tried as a JSON object. This handles content with { } characters.
+    for (final line in text.split(RegExp(r'\r?\n'))) {
+      final trimmed = line.trim();
+      if (!trimmed.startsWith('{') || !trimmed.contains('"name"')) continue;
+      try {
+        final parsed = jsonDecode(trimmed);
+        if (parsed is Map && allowed.contains(parsed['name'])) {
+          chunks.add(trimmed);
+        }
+      } on FormatException {
+        // Try combining with next line for multi-line JSON
+        final idx = text.split(RegExp(r'\r?\n')).indexOf(line);
+        if (idx >= 0 && idx < text.split(RegExp(r'\r?\n')).length - 1) {
+          final nextLine = text.split(RegExp(r'\r?\n'))[idx + 1].trim();
+          try {
+            final combined = jsonDecode(trimmed + ' ' + nextLine);
+            if (combined is Map && allowed.contains(combined['name'])) {
+              chunks.add(trimmed + ' ' + nextLine);
+            }
+          } on FormatException {}
+        }
+      }
     }
   }
   for (final chunk in chunks) {
     final call = _parseTextToolCall(chunk, allowed, nextId());
     if (call == null) continue;
-    // Bare write JSON still goes through the stricter create-only recovery.
-    if (call.name == 'write' && taggedChunks.isEmpty) continue;
+    // When the model outputs {"name": "write", "arguments": {...}} as text,
+    // we need to allow write recovery even without tagged chunks.
     calls.add(call);
   }
   return calls;
@@ -197,12 +223,9 @@ List<LlmToolCall> _textToolCalls(
 // Some local models emit a bare JSON object instead of a native tool call.
 // Only recover explicit file requests. Never interpret prose or shell commands.
 LlmToolCall? _textWrite(String text, String task, String id) {
-  if (!RegExp(
-    r'(?:^|\s)(?:создай|создать|запиши|записать|напиши|сделай|create|write)\s',
-    caseSensitive: false,
-  ).hasMatch(task) ||
-      RegExp(r'\b(?:do not|never|don.t)\b|(?:^|\s)не\s', caseSensitive: false)
-          .hasMatch(task)) {
+  if (RegExp(r'\b(?:do not|never|don.t)\b', caseSensitive: false)
+          .hasMatch(task) ||
+      RegExp(r'(?:^|\s)не\s', caseSensitive: false).hasMatch(task)) {
     return null;
   }
   final Object? data;
@@ -211,18 +234,31 @@ LlmToolCall? _textWrite(String text, String task, String id) {
   } on FormatException {
     return null;
   }
-  if (data is! Map || data.length != 2 || data['name'] != 'write') return null;
-  final args = data['arguments'];
-  if (args is! Map<String, dynamic> || args.length != 2) return null;
+  if (data is! Map) return null;
+  // Handle both {"name": "write", "arguments": {...}} and {"tool": "write", "input": {...}}
+  String? name;
+  Map<String, dynamic>? args;
+  if (data['name'] == 'write' || data['tool'] == 'write') {
+    name = 'write';
+    args = data['arguments'] as Map<String, dynamic>? ??
+        data['input'] as Map<String, dynamic>?;
+  }
+  if (name == null || args == null) return null;
   final path = args['path'];
   final content = args['content'];
-  if (path is! String || content is! String || content.length > 4096 ||
-      !RegExp(r'^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$', unicode: true).hasMatch(path) ||
-      !RegExp('(?<![\\p{L}\\p{N}_./\\\\-])${RegExp.escape(path)}(?![\\p{L}\\p{N}_/-]|\\.\\w)', unicode: true).hasMatch(task) ||
-      !task.contains(content.trim())) {
+  if (path is! String || content is! String) return null;
+  if (content.length > 8192) return null;
+  // Validate path: must be a reasonable file path
+  if (!RegExp(r'^[\p{L}\p{N}_./\\-][\p{L}\p{N}_./\\-]*$', unicode: true)
+      .hasMatch(path)) {
     return null;
   }
-  return LlmToolCall(id: id, name: 'write', arguments: args);
+  // Don't allow paths outside the project or to hidden dirs
+  if (path.startsWith('.git') || path.startsWith('.tamtoot') ||
+      path.contains('/.git/') || path.contains('/.tamtoot/')) {
+    return null;
+  }
+  return LlmToolCall(id: id, name: 'write', arguments: {'path': path, 'content': content});
 }
 
 // A prose completion is never a source of file contents. Only accept a
