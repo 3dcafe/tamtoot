@@ -99,11 +99,16 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Verify agent project file check
+        run: flutter test --no-pub test/opencode_project_writes_test.dart
+
       - name: Build signed release AAB
         shell: bash
         run: |
           set -euo pipefail
-          flutter build appbundle --release --build-name "$PLAY_VERSION_NAME" --build-number "$PLAY_VERSION_CODE"
+          flutter build appbundle --release \
+            --build-name "$PLAY_VERSION_NAME" --build-number "$PLAY_VERSION_CODE" \
+            --dart-define="TAMTOOT_BUILD_VERSION=$PLAY_VERSION_NAME+$PLAY_VERSION_CODE"
           bundle=build/app/outputs/bundle/release/app-release.aab
           test -f "$bundle"
           jarsigner -verify "$bundle"

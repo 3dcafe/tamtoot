@@ -43,6 +43,8 @@ class _IdeShellState extends ConsumerState<IdeShell> {
   late final Future<String> _appVersion = _loadAppVersion();
 
   Future<String> _loadAppVersion() async {
+    const buildVersion = String.fromEnvironment('TAMTOOT_BUILD_VERSION');
+    if (buildVersion.isNotEmpty) return buildVersion;
     try {
       final manifest = await rootBundle.loadString('pubspec.yaml');
       final match = RegExp(
