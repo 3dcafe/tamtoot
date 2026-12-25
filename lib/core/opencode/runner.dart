@@ -110,8 +110,13 @@ Use a short unique oldString from the current file, without line numbers. Use wr
 After a write or edit, read the tool result. If it reports build or analyzer errors, fix them before finishing.
 Use tools instead of describing a plan. Prefer one useful tool call at a time. Use shell for the real check the task asks for, such as the project build or analyzer.
 If a check fails, fix the cause and run the same check again. A failed check is not completion. When finished, reply in the user's language with one or two short sentences: what changed and what was checked. Do not repeat tool output, plans or thinking tags.
-'''
-      .trim();
+
+IMPORTANT: When calling tools, use the native tool call format provided by the API. Do NOT output tool calls as JSON text.
+If the API does not support native tool calls, output each tool call as a separate JSON object on its own line:
+{"name": "write", "arguments": {"path": "filename", "content": "..."}}
+{"name": "read", "arguments": {"path": "filename"}}
+Each JSON object must be on a separate line. Do not combine multiple tool calls into one JSON object.
+'''.trim();
 }
 
 /// Exponential retry policy, ported from model-retry.ts: 2 s base, 10 s cap
@@ -170,6 +175,8 @@ LlmToolCall? _parseTextToolCall(String text, Set<String> allowed, String id) {
 }
 
 // Some local models print a tool call as text instead of a native tool_calls field.
+// Uses line-by-line parsing because regex fails when JSON content contains
+// { } characters (e.g. Go code: func main() { ... }).
 List<LlmToolCall> _textToolCalls(
   String text,
   Set<String> allowed,
@@ -186,17 +193,27 @@ List<LlmToolCall> _textToolCalls(
   final chunks = [...taggedChunks];
   if (chunks.isEmpty) {
     final trimmed = text
-        .replaceAll(RegExp(r'</?tool_call>', caseSensitive: false), '')
+        .replaceFirst(RegExp(r'^\s*<tool_call>', caseSensitive: false), '')
+        .replaceFirst(RegExp(r'</tool_call>\s*$', caseSensitive: false), '')
         .trim();
-    if (trimmed.startsWith('{') && trimmed.contains('"name"')) {
-      chunks.add(trimmed);
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return calls;
+    // Accept a single formatted object or one complete JSON object per line.
+    final single = _parseTextToolCall(trimmed, allowed, nextId());
+    if (single != null) {
+      if (single.name != 'write') calls.add(single);
+      return calls;
     }
+    for (final line in const LineSplitter().convert(trimmed)) {
+      if (line.trim().isEmpty) continue;
+      final call = _parseTextToolCall(line, allowed, nextId());
+      if (call == null || call.name == 'write') return [];
+      calls.add(call);
+    }
+    return calls;
   }
   for (final chunk in chunks) {
     final call = _parseTextToolCall(chunk, allowed, nextId());
     if (call == null) continue;
-    // Bare write JSON still goes through the stricter create-only recovery.
-    if (call.name == 'write' && taggedChunks.isEmpty) continue;
     calls.add(call);
   }
   return calls;
@@ -221,8 +238,11 @@ LlmToolCall? _textWrite(String text, String task, String id) {
   } on FormatException {
     return null;
   }
-  if (data is! Map || data.length != 2 || data['name'] != 'write') return null;
-  final args = data['arguments'];
+  if (data is! Map) return null;
+  if (data.length != 2 || (data['name'] ?? data['tool']) != 'write') {
+    return null;
+  }
+  final args = data['arguments'] ?? data['input'];
   if (args is! Map<String, dynamic> || args.length != 2) return null;
   final path = args['path'];
   final content = args['content'];
