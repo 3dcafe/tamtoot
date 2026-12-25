@@ -40,6 +40,7 @@ class _IdeShellState extends ConsumerState<IdeShell> {
   late IdeSession session;
   VoidCallback? _stopFileDrops;
   int _sidebar = 0;
+  static const _testBuild = bool.fromEnvironment('TAMTOOT_TEST_BUILD');
   late final Future<String> _appVersion = _loadAppVersion();
 
   Future<String> _loadAppVersion() async {
@@ -526,7 +527,7 @@ class _IdeShellState extends ConsumerState<IdeShell> {
           child: FutureBuilder<String>(
             future: _appVersion,
             builder: (context, snapshot) => Text(
-              'FOUNDATION  ${snapshot.data ?? '…'}',
+              '${_testBuild ? 'TEST' : 'FOUNDATION'}  ${snapshot.data ?? '…'}',
               style: TextStyle(
                 fontSize: 10,
                 letterSpacing: 1,

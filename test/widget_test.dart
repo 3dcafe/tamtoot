@@ -30,7 +30,9 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('FOUNDATION  $buildVersion'), findsOneWidget);
+      const testBuild = bool.fromEnvironment('TAMTOOT_TEST_BUILD');
+      expect(find.text('TEST  $buildVersion'), testBuild ? findsOneWidget : findsNothing);
+      expect(find.text('FOUNDATION  $buildVersion'), testBuild ? findsNothing : findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
   }
