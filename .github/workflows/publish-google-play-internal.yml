@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version_code:
-        description: 'Unused Google Play versionCode. Leave blank to use pubspec.yaml.'
+        description: 'Optional versionCode override. Leave blank for automatic numbering.'
         required: false
         type: string
 
@@ -24,30 +24,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Resolve internal test version
-        env:
-          INPUT_VERSION_CODE: ${{ inputs.version_code }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          ruby -ryaml - <<'RUBY'
-          version = YAML.safe_load(File.read('pubspec.yaml')).fetch('version').to_s
-          match = /\A(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\+([1-9]\d{0,9})\z/.match(version)
-          unless match && match[2].to_i <= 2100000000
-            abort '::error file=pubspec.yaml::Expected version x.y.z+N with N between 1 and 2100000000'
-          end
-          code = ENV.fetch('INPUT_VERSION_CODE', '').strip
-          code = match[2] if code.empty?
-          unless /\A[1-9]\d{0,9}\z/.match?(code) && code.to_i <= 2100000000
-            abort '::error::version_code must be an integer between 1 and 2100000000'
-          end
-          File.open(ENV.fetch('GITHUB_ENV'), 'a') do |env|
-            env.puts "PLAY_VERSION_NAME=#{match[1]}"
-            env.puts "PLAY_VERSION_CODE=#{code}"
-          end
-          puts "Internal test version #{match[1]}+#{code}"
-          RUBY
 
       - name: Validate publishing secrets
         shell: bash
@@ -71,6 +47,22 @@ jobs:
           if key.get('type') != 'service_account' or not key.get('client_email') or not key.get('private_key'):
               raise SystemExit('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON must contain a service account JSON key')
           PY
+
+      - name: Authenticate for Google Play version lookup
+        id: play_auth
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Resolve next Google Play version
+        env:
+          PLAY_ACCESS_TOKEN: ${{ steps.play_auth.outputs.access_token }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+        run: ruby tool/google_play_version.rb
 
       - name: Set up Java
         uses: actions/setup-java@v4
