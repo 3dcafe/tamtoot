@@ -2,6 +2,16 @@
 
 Workflow `.github/workflows/publish-google-play.yml` запускается вручную: Actions → Publish Google Play production → Run workflow. Он собирает подписанный AAB и отправляет релиз сразу в production с `status: completed`, без внутреннего тестирования. Push сам публикацию не запускает. Локально ничего собирать не нужно.
 
+## Внутреннее тестирование и ручной выпуск
+
+1. В Play Console откройте «Внутреннее тестирование» → «Тестировщики», добавьте свой Google-аккаунт и сохраните список. Сервисному аккаунту из существующих секретов GitHub нужен доступ к выпуску в тестовых треках.
+2. Запустите **Actions → Publish Google Play internal testing → Run workflow**. Если номер после `+` в `pubspec.yaml` уже занят, укажите в поле `version_code` новый номер выше всех ранее загруженных. Поле меняет только эту сборку. При пустом поле используется номер из проекта.
+3. После загрузки откройте на устройстве ссылку для участия из Play Console под добавленным аккаунтом и установите приложение через Google Play. Номер проверяемой сборки указан в итогах GitHub Actions. Подписанный AAB доступен в артефактах как `tamtoot-google-play-internal-aab` в течение 14 дней.
+4. После проверки создайте выпуск в Production в Play Console, выберите «Добавить из библиотеки» и укажите проверенный `versionCode`. Проверьте релиз и подтвердите отправку вручную. Не запускайте для этого повторную сборку через production workflow, поскольку Google Play уже принял этот номер.
+5. Если нужны исправления, повторите внутреннее тестирование с новым номером. Учитывайте занятые тестами номера при следующем обновлении `pubspec.yaml`.
+
+Подробнее в справке Google о [тестировщиках](https://support.google.com/googleplay/android-developer/answer/9845334?hl=ru) и [создании выпуска](https://support.google.com/googleplay/android-developer/answer/9859348?hl=ru).
+
 ## Secrets
 
 GitHub → Settings → Secrets and variables → Actions → New repository secret:
@@ -20,7 +30,7 @@ GitHub → Settings → Secrets and variables → Actions → New repository sec
 
 В Google Cloud включите Google Play Android Developer API, создайте сервисный аккаунт и его JSON-ключ. Email из `client_email` пригласите в Play Console → Users and permissions, предоставьте доступ к Tamtoot и разрешение выпуска в production. JSON вставьте в соответствующий secret. Package name workflow: `dev.tamtoot.tamtoot`; он должен совпадать с уже опубликованным приложением.
 
-Workflow читает `version` из `pubspec.yaml` выбранной ветки. Например, `0.1.10+10` даёт versionName `0.1.10` и versionCode `10`. Перед публикацией увеличьте число после `+` выше всех ранее загруженных versionCode. Workflow проверяет формат и диапазон 1–2100000000. Он не сверяется с историей Play и не увеличивает номер автоматически. Поля ручного ввода нет.
+Workflow прямой публикации в production читает `version` из `pubspec.yaml` выбранной ветки. Например, `0.1.10+10` даёт versionName `0.1.10` и versionCode `10`. Перед публикацией увеличьте число после `+` выше всех ранее загруженных versionCode. Workflow проверяет формат и диапазон 1–2100000000. Он не сверяется с историей Play и не увеличивает номер автоматически. Поля ручного ввода нет.
 
 Google может отправить обновление на проверку. `completed` обозначает полный rollout после допуска к публикации, а не обход проверки. Если в Play Console включена Managed publishing, одобренные изменения могут ожидать ручной публикации. Отдельные состояния аккаунта/приложения могут требовать действий в консоли; workflow не меняет настройки аккаунта.
 
