@@ -40,6 +40,17 @@ module PlayVersion
     end
   end
 
+  # Use the service account key directly. No IAM impersonation or token output.
+  def self.access_token(json)
+    require 'googleauth'
+    require 'stringio'
+    credentials = Google::Auth::ServiceAccountCredentials.make_creds(
+      json_key_io: StringIO.new(json),
+      scope: ['https://www.googleapis.com/auth/androidpublisher']
+    )
+    credentials.fetch_access_token!.fetch('access_token')
+  end
+
   def self.request(method, path, token)
     uri = URI(URL + path)
     type = { post: Net::HTTP::Post, get: Net::HTTP::Get, delete: Net::HTTP::Delete }.fetch(method)
@@ -59,7 +70,12 @@ end
 
 if $PROGRAM_NAME == __FILE__
   version = YAML.safe_load(File.read('pubspec.yaml')).fetch('version').to_s
-  token = ENV.fetch('PLAY_ACCESS_TOKEN')
+  begin
+    token = PlayVersion.access_token(ENV.fetch('PLAY_JSON'))
+  rescue StandardError => e
+    # Auth errors can contain the signed assertion. Keep it out of CI logs.
+    abort "::error::Google Play OAuth failed (#{e.class}). Check the service account key and connectivity."
+  end
   abort 'Missing Google Play access token' if token.empty?
   name, number = PlayVersion.resolve(version, ENV.fetch('INPUT_VERSION_CODE', '').strip) do |method, path|
     PlayVersion.request(method, path, token)

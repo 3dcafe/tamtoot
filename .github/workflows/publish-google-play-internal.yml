@@ -48,19 +48,17 @@ jobs:
               raise SystemExit('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON must contain a service account JSON key')
           PY
 
-      - name: Authenticate for Google Play version lookup
-        id: play_auth
-        uses: google-github-actions/auth@v3
+      - name: Set up Ruby for Play API
+        uses: ruby/setup-ruby@v1
         with:
-          credentials_json: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
-          token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
-          create_credentials_file: false
-          export_environment_variables: false
+          ruby-version: '3.4'
+
+      - name: Install Google Auth
+        run: gem install googleauth --version 1.15.1 --no-document
 
       - name: Resolve next Google Play version
         env:
-          PLAY_ACCESS_TOKEN: ${{ steps.play_auth.outputs.access_token }}
+          PLAY_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
           INPUT_VERSION_CODE: ${{ inputs.version_code }}
         run: ruby tool/google_play_version.rb
 

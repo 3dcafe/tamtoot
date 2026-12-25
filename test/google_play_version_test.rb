@@ -56,6 +56,9 @@ class GooglePlayVersionTest < Minitest::Test
       assert_equal 'google-play-production', workflow.fetch('concurrency').fetch('group')
       steps = workflow.fetch('jobs').fetch('publish').fetch('steps')
       resolve_index = steps.index { |s| s['run'] == 'ruby tool/google_play_version.rb' }
+      refute steps.any? { |s| s['uses'].to_s.start_with?('google-github-actions/auth@') }
+      assert_equal '${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}', steps.fetch(resolve_index).fetch('env').fetch('PLAY_JSON')
+      assert steps.take(resolve_index).any? { |s| s['run'].to_s.start_with?('gem install googleauth ') }
       build_index = steps.index { |s| s['run'].to_s.include?('--build-number "$PLAY_VERSION_CODE"') }
       assert_operator resolve_index, :<, build_index
       upload = steps.find { |s| s['uses'].to_s.include?('upload-google-play') }
