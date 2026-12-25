@@ -50,6 +50,15 @@ an unchanged file range, stops after five consecutive tool errors, and bounds
 each tool result to 24,000 characters. Empty responses are reported explicitly.
 These bounds do not replace a full context-compaction implementation.
 
+`edit` requires a current read of the file, matching OpenCode's read-before-edit
+rule. `read` shows CRLF files without trailing carriage returns, so copied
+`oldString` values stay matchable. After `write`, `edit`, `edit_lines`, or
+`append`, a misplaced C# `using` directive is moved to the top of the file, then
+the tool checks the changed C# or Dart file when a nearby project exists and
+appends up to 20 compiler or analyzer errors to that tool result. The edit
+itself still succeeds. A failed shell check, or a finish while those errors
+remain unresolved, gets one fix-and-recheck reminder and then stops the turn.
+
 The trash button deletes the selected session, first stopping its run. Disk
 writes are serialized and deleted IDs are tombstoned, so delayed streaming
 snapshots cannot recreate a deleted conversation. Another session is selected,

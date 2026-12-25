@@ -132,9 +132,7 @@ class ToolContext {
   void assertCanMutate(String path) {
     final resolved = resolve(path);
     if (!resolved.inside) {
-      throw ToolFailure(
-        'Refusing to modify a file outside the project: $path',
-      );
+      throw ToolFailure('Refusing to modify a file outside the project: $path');
     }
   }
 }
@@ -166,15 +164,28 @@ class Tool {
       LlmToolDef(name: name, description: description, parameters: parameters);
 }
 
-Map<String, dynamic> _object(Map<String, dynamic> properties, List<String> required) =>
-    {'type': 'object', 'properties': properties, 'required': required};
+Map<String, dynamic> _object(
+  Map<String, dynamic> properties,
+  List<String> required,
+) => {'type': 'object', 'properties': properties, 'required': required};
 
 typedef _Match = ({int start, int end});
 typedef _ReplaceFn = String Function(_Match);
 
 List<Tool> defaultTools() => [
-  _read(), _write(), _edit(), _editLines(), _append(), _shell(), _glob(), _grep(), codeGraphTool(), _updatePlan(),
-  _projectMemory(), _projectDiff(), _checkUi(),
+  _read(),
+  _write(),
+  _edit(),
+  _editLines(),
+  _append(),
+  _shell(),
+  _glob(),
+  _grep(),
+  codeGraphTool(),
+  _updatePlan(),
+  _projectMemory(),
+  _projectDiff(),
+  _checkUi(),
 ];
 
 Tool _updatePlan() => Tool(
@@ -183,20 +194,29 @@ Tool _updatePlan() => Tool(
       'Record the current plan for a multi-step task. Send the full plan '
       'each time. Keep at most one step in progress and mark a step complete '
       'after the work or verification succeeds.',
-  parameters: _object({
-    'plan': {
-      'type': 'array',
-      'minItems': 1,
-      'maxItems': 8,
-      'items': _object({
-        'step': {'type': 'string', 'description': 'A short, verifiable step'},
-        'status': {
-          'type': 'string',
-          'enum': ['pending', 'in_progress', 'completed'],
-        },
-      }, ['step', 'status']),
+  parameters: _object(
+    {
+      'plan': {
+        'type': 'array',
+        'minItems': 1,
+        'maxItems': 8,
+        'items': _object(
+          {
+            'step': {
+              'type': 'string',
+              'description': 'A short, verifiable step',
+            },
+            'status': {
+              'type': 'string',
+              'enum': ['pending', 'in_progress', 'completed'],
+            },
+          },
+          ['step', 'status'],
+        ),
+      },
     },
-  }, ['plan']),
+    ['plan'],
+  ),
   execute: (input, context) async {
     final plan = input['plan'];
     if (plan is! List || plan.isEmpty || plan.length > 8) {
@@ -207,9 +227,13 @@ Tool _updatePlan() => Tool(
     for (final item in plan) {
       final step = item is Map ? item['step'] : null;
       final status = item is Map ? item['status'] : null;
-      if (step is! String || step.trim().isEmpty || step.length > 200 ||
+      if (step is! String ||
+          step.trim().isEmpty ||
+          step.length > 200 ||
           !const ['pending', 'in_progress', 'completed'].contains(status)) {
-        throw const ToolFailure('Each step needs a short description and a valid status.');
+        throw const ToolFailure(
+          'Each step needs a short description and a valid status.',
+        );
       }
       if (status == 'in_progress' && ++inProgress > 1) {
         throw const ToolFailure('Only one step may be in progress.');
@@ -233,18 +257,22 @@ Tool _read() => Tool(
       'returned one per line. Use offset and limit to read large files or '
       'directories in sections. Prefer one larger read over many small '
       'slices, and use grep to find specific content in large files.',
-  parameters: _object({
-    'path': {'type': 'string', 'description': 'File or directory to read'},
-    'offset': {
-      'type': 'integer',
-      'description': 'The line or directory entry to start reading from (1-based)',
+  parameters: _object(
+    {
+      'path': {'type': 'string', 'description': 'File or directory to read'},
+      'offset': {
+        'type': 'integer',
+        'description':
+            'The line or directory entry to start reading from (1-based)',
+      },
+      'limit': {
+        'type': 'integer',
+        'description':
+            'The maximum number of lines or directory entries to read (defaults to and capped at $_readCap)',
+      },
     },
-    'limit': {
-      'type': 'integer',
-      'description':
-          'The maximum number of lines or directory entries to read (defaults to and capped at $_readCap)',
-    },
-  }, ['path']),
+    ['path'],
+  ),
   execute: (input, context) async {
     final path = '${input['path'] ?? ''}';
     final resolved = context.resolve(path);
@@ -259,16 +287,21 @@ Tool _read() => Tool(
     );
 
     if (entity == FileSystemEntityType.directory) {
-      final entries = Directory(resolved.absolute)
-          .listSync()
-          .map((e) => (
-              name: e.path.split(Platform.pathSeparator).last,
-              isDir: e is Directory,
-            ))
-          .toList()
-        ..sort((a, b) => a.isDir == b.isDir
-            ? a.name.toLowerCase().compareTo(b.name.toLowerCase())
-            : (a.isDir ? -1 : 1));
+      final entries =
+          Directory(resolved.absolute)
+              .listSync()
+              .map(
+                (e) => (
+                  name: e.path.split(Platform.pathSeparator).last,
+                  isDir: e is Directory,
+                ),
+              )
+              .toList()
+            ..sort(
+              (a, b) => a.isDir == b.isDir
+                  ? a.name.toLowerCase().compareTo(b.name.toLowerCase())
+                  : (a.isDir ? -1 : 1),
+            );
       final page = entries.skip(offset - 1).take(limit).toList();
       final buffer = StringBuffer(
         page.isEmpty
@@ -276,25 +309,35 @@ Tool _read() => Tool(
             : 'Read directory $path, entries $offset-${offset + page.length - 1}',
       );
       for (final entry in page) {
-        buffer.write('\n${entry.name}${entry.isDir ? Platform.pathSeparator : ''}');
+        buffer.write(
+          '\n${entry.name}${entry.isDir ? Platform.pathSeparator : ''}',
+        );
       }
       if (offset - 1 + page.length < entries.length) {
         buffer.write(
           '\n[Output truncated. Continue reading with offset: ${offset + page.length}]',
         );
       }
-      return ToolResult(buffer.toString(), metadata: {'truncated': page.length < entries.length});
+      return ToolResult(
+        buffer.toString(),
+        metadata: {'truncated': page.length < entries.length},
+      );
     }
 
     final file = File(resolved.absolute);
     final bytes = await file.openRead(0, 8192).expand((c) => c).toList();
     if (bytes.contains(0)) {
-      throw ToolFailure(
-        'Cannot read $path: it appears to be a binary file.',
-      );
+      throw ToolFailure('Cannot read $path: it appears to be a binary file.');
     }
     final raw = await file.readAsBytes();
-    final lines = utf8.decode(raw).split('\n');
+    final lines = utf8
+        .decode(raw)
+        .split('\n')
+        .map(
+          (line) =>
+              line.endsWith('\r') ? line.substring(0, line.length - 1) : line,
+        )
+        .toList();
     if (lines.isNotEmpty && lines.last.isEmpty) lines.removeLast();
     if (offset > lines.length && lines.isNotEmpty) {
       throw ToolFailure(
@@ -315,14 +358,17 @@ Tool _read() => Tool(
         '\n[Output truncated. Continue reading with offset: ${offset + page.length}]',
       );
     }
-    return ToolResult(buffer.toString(), metadata: {
-      if (buffer.length <= 24000 && page.isNotEmpty)
-        'readWindow': (
-          digest: sha256.convert(raw).toString(),
-          start: offset,
-          end: offset + page.length - 1,
-        ),
-    });
+    return ToolResult(
+      buffer.toString(),
+      metadata: {
+        if (buffer.length <= 24000 && page.isNotEmpty)
+          'readWindow': (
+            digest: sha256.convert(raw).toString(),
+            start: offset,
+            end: offset + page.length - 1,
+          ),
+      },
+    );
   },
 );
 
@@ -344,7 +390,10 @@ String _missingMessage(ToolContext context, String path, String absolute) {
         .toList();
     if (suggestions.isNotEmpty) {
       final dir = path.contains(Platform.pathSeparator)
-          ? path.substring(0, path.length - path.split(Platform.pathSeparator).last.length)
+          ? path.substring(
+              0,
+              path.length - path.split(Platform.pathSeparator).last.length,
+            )
           : '';
       return 'File not found: $path\n\nDid you mean one of these?\n'
           '${suggestions.map((s) => '$dir$s').join('\n')}';
@@ -359,13 +408,262 @@ String _missingMessage(ToolContext context, String path, String absolute) {
 // token or apply line numbers against a file that has since changed.
 typedef ReadWindow = ({String digest, int start, int end});
 
-Future<void> _checkExistingFile(ToolContext context, File file, String path) async {
+const _maxSourceErrors = 20;
+const _sourceCheckTimeout = Duration(seconds: 90);
+
+ReadWindow _windowOf(List<int> raw) {
+  final lines = utf8.decode(raw).split('\n');
+  if (lines.isNotEmpty && lines.last.isEmpty) lines.removeLast();
+  return (
+    digest: sha256.convert(raw).toString(),
+    start: 1,
+    end: lines.isEmpty ? 1 : lines.length,
+  );
+}
+
+void _assertCurrentRead(ToolContext context, String path, List<int> raw) {
+  final window = context.lastRead;
+  if (window == null) {
+    throw ToolFailure('Read $path before editing it.', needsFreshRead: true);
+  }
+  if (sha256.convert(raw).toString() != window.digest) {
+    throw ToolFailure(
+      'File changed since read: $path. Read it again.',
+      needsFreshRead: true,
+    );
+  }
+}
+
+String? _nearestFile(String start, String root, String suffix) {
+  var dir = Directory(start);
+  final boundary = Directory(root).absolute.path;
+  while (true) {
+    for (final entity in dir.listSync()) {
+      if (entity is File && entity.path.endsWith(suffix)) return entity.path;
+    }
+    if (dir.path == boundary || dir.parent.path == dir.path) return null;
+    if (!dir.path.startsWith(boundary)) return null;
+    dir = dir.parent;
+  }
+}
+
+String? _toolExecutable(String name) {
+  final path = Platform.environment['PATH'] ?? '';
+  for (final dir in [
+    ...path.split(Platform.isWindows ? ';' : ':'),
+    if (name == 'dotnet') '/usr/local/share/dotnet',
+    if (name == 'dart') '/Users/latin/Documents/Flutter/3_44_1/bin',
+  ]) {
+    if (dir.isEmpty) continue;
+    final candidate = File('$dir${Platform.pathSeparator}$name');
+    if (candidate.existsSync()) return candidate.path;
+  }
+  return null;
+}
+
+Future<String?> _runSourceCheck(
+  ToolContext context,
+  String executable,
+  List<String> arguments,
+  String workdir,
+) async {
+  context.checkActive();
+  Process process;
+  try {
+    process = await Process.start(
+      executable,
+      arguments,
+      workingDirectory: workdir,
+    );
+  } on ProcessException {
+    return null;
+  }
+  context.onProcess?.call(process);
+  final output = StringBuffer();
+  final decoder = const Utf8Decoder(allowMalformed: true);
+  final done = Future.wait([
+    process.stdout.transform(decoder).forEach(output.write),
+    process.stderr.transform(decoder).forEach(output.write),
+  ]);
+  try {
+    final code = await process.exitCode.timeout(_sourceCheckTimeout);
+    await done;
+    context.checkActive();
+    return code == 0 ? '' : output.toString();
+  } on TimeoutException {
+    process.kill(ProcessSignal.sigkill);
+    await process.exitCode;
+    await done;
+    return 'Source check timed out.';
+  } finally {
+    context.onProcess?.call(null);
+  }
+}
+
+String _capDiagnostics(String file, List<String> errors) {
+  if (errors.isEmpty) return '';
+  final limited = errors.take(_maxSourceErrors).toList();
+  final more = errors.length - limited.length;
+  return [
+    'Build errors detected in this file, please fix:',
+    '<diagnostics file="$file">',
+    ...limited,
+    if (more > 0) '... and $more more',
+    '</diagnostics>',
+  ].join('\n');
+}
+
+Future<String> _fileCheck(ToolContext context, String path) async {
+  final absolute = context.resolve(path).absolute;
+  final lower = absolute.toLowerCase();
+  final root = context.resolve('').absolute;
+  try {
+    if (lower.endsWith('.cs')) {
+      final project = _nearestFile(File(absolute).parent.path, root, '.csproj');
+      final dotnet = _toolExecutable('dotnet');
+      if (project == null || dotnet == null) return '';
+      final output = await _runSourceCheck(context, dotnet, [
+        'build',
+        '--nologo',
+        '-v',
+        'q',
+      ], File(project).parent.path);
+      if (output == null || output.isEmpty) return '';
+      final name = absolute.split(Platform.pathSeparator).last;
+      final errors = output
+          .split('\n')
+          .map((line) => line.trim())
+          .where(
+            (line) =>
+                line.contains('error ') &&
+                (line.contains(name) ||
+                    line.contains('error CS') ||
+                    line.contains('error MSB')),
+          )
+          .toList();
+      return _capDiagnostics(
+        path,
+        errors.isEmpty ? ['ERROR $output'.split('\n').first] : errors,
+      );
+    }
+    if (lower.endsWith('.dart')) {
+      final project = _nearestFile(
+        File(absolute).parent.path,
+        root,
+        'pubspec.yaml',
+      );
+      final dart = _toolExecutable('dart');
+      if (project == null || dart == null) return '';
+      final output = await _runSourceCheck(context, dart, [
+        'analyze',
+        '--no-fatal-warnings',
+        absolute,
+      ], File(project).parent.path);
+      if (output == null || output.isEmpty) return '';
+      final errors = output
+          .split('\n')
+          .map((line) => line.trim())
+          .where(
+            (line) => RegExp(r'\berror\b', caseSensitive: false).hasMatch(line),
+          )
+          .toList();
+      return _capDiagnostics(
+        path,
+        errors.isEmpty ? [output.split('\n').first] : errors,
+      );
+    }
+  } on ToolFailure {
+    rethrow;
+  } catch (_) {
+    return '';
+  }
+  return '';
+}
+
+final _csharpUsing = RegExp(
+  r'^\s*(?:global\s+)?using\s+(?:static\s+)?[\w.]+(?:\s*=\s*[\w.<>,\s]+)?\s*;\s*$',
+);
+
+String _hoistCSharpUsings(String source) {
+  final eol = source.contains('\r\n') ? '\r\n' : '\n';
+  final endsWithNewline = source.endsWith('\n');
+  final lines = source.split('\n').map((line) {
+    return line.endsWith('\r') ? line.substring(0, line.length - 1) : line;
+  }).toList();
+  if (lines.isNotEmpty && lines.last.isEmpty) lines.removeLast();
+  final usings = <String>[];
+  final body = <String>[];
+  var seenCode = false;
+  var misplaced = false;
+  for (final line in lines) {
+    if (_csharpUsing.hasMatch(line)) {
+      final normalized = line.trim();
+      if (!usings.contains(normalized)) usings.add(normalized);
+      if (seenCode) misplaced = true;
+      continue;
+    }
+    if (line.trim().isNotEmpty) seenCode = true;
+    body.add(line);
+  }
+  if (!misplaced || usings.isEmpty) return source;
+  while (body.isNotEmpty && body.first.trim().isEmpty) {
+    body.removeAt(0);
+  }
+  final hoisted = [...usings, '', ...body];
+  return '${hoisted.join(eol)}${endsWithNewline ? eol : ''}';
+}
+
+Future<void> _hoistFileUsings(ToolContext context, String path) async {
+  if (!path.toLowerCase().endsWith('.cs')) return;
+  final file = File(context.resolve(path).absolute);
+  if (!file.existsSync()) return;
+  final raw = await file.readAsBytes();
+  final hasBom =
+      raw.length >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf;
+  final source = utf8.decode(hasBom ? raw.sublist(3) : raw);
+  final hoisted = _hoistCSharpUsings(source);
+  if (hoisted == source) return;
+  context.checkActive();
+  await file.writeAsBytes([
+    if (hasBom) ...[0xef, 0xbb, 0xbf],
+    ...utf8.encode(hoisted),
+  ]);
+}
+
+Future<ToolResult> _finishMutation(
+  ToolContext context,
+  String path,
+  String message, {
+  Map<String, dynamic> metadata = const {},
+}) async {
+  await _hoistFileUsings(context, path);
+  final raw = await File(context.resolve(path).absolute).readAsBytes();
+  final check = await _fileCheck(context, path);
+  return ToolResult(
+    check.isEmpty ? message : '$message\n\n$check',
+    metadata: {
+      ...metadata,
+      'readWindow': _windowOf(raw),
+      if (check.isNotEmpty) 'sourceErrors': true,
+    },
+  );
+}
+
+Future<void> _checkExistingFile(
+  ToolContext context,
+  File file,
+  String path,
+) async {
   if (await FileSystemEntity.type(file.path, followLinks: false) !=
       FileSystemEntityType.file) {
     throw ToolFailure('Expected an existing regular file: $path');
   }
-  final root = await Directory(context.resolve('').absolute).resolveSymbolicLinks();
-  if (!(await file.resolveSymbolicLinks()).startsWith('$root${Platform.pathSeparator}')) {
+  final root = await Directory(
+    context.resolve('').absolute,
+  ).resolveSymbolicLinks();
+  if (!(await file.resolveSymbolicLinks()).startsWith(
+    '$root${Platform.pathSeparator}',
+  )) {
     throw ToolFailure('File resolves outside the project: $path');
   }
 }
@@ -392,7 +690,9 @@ String _routeKey(RegExpMatch match) =>
     '${match.group(1)!.toUpperCase()} ${match.group(2)}';
 
 String? _nestedNewRoute(String before, String after) {
-  final existing = {for (final match in _httpRoute.allMatches(before)) _routeKey(match)};
+  final existing = {
+    for (final match in _httpRoute.allMatches(before)) _routeKey(match),
+  };
   for (final match in _httpRoute.allMatches(after)) {
     final route = _routeKey(match);
     if (existing.contains(route)) continue;
@@ -483,7 +783,9 @@ String _keepLastRoutes(String source) {
 
 String _hoistNestedRoutes(String before, String after) {
   var result = before;
-  final existing = {for (final match in _httpRoute.allMatches(before)) _routeKey(match)};
+  final existing = {
+    for (final match in _httpRoute.allMatches(before)) _routeKey(match),
+  };
   for (final match in _httpRoute.allMatches(after)) {
     final route = _routeKey(match);
     if (existing.contains(route)) continue;
@@ -547,7 +849,9 @@ int _safeInsertIndex(String source, int end) {
 String _insertKeepingOriginal(String source, int at, String addition) {
   var extra = addition;
   if (extra.isEmpty) return source;
-  if (at > 0 && !source.substring(0, at).endsWith('\n') && !extra.startsWith('\n')) {
+  if (at > 0 &&
+      !source.substring(0, at).endsWith('\n') &&
+      !extra.startsWith('\n')) {
     extra = '\n$extra';
   }
   if (!extra.endsWith('\n')) extra = '$extra\n';
@@ -588,7 +892,7 @@ String _keepPreservedRoutes(
     route == null
         ? 'Preserved app.Run(). Insert the new handler before app.Run().'
         : 'Preserved existing route $route. Insert the new handler at the top level, before app.Run(), '
-            'not inside another handler. Keep the original lines and add the new code after them.',
+              'not inside another handler. Keep the original lines and add the new code after them.',
   );
 }
 
@@ -597,15 +901,21 @@ void _guardPreservedRoutes(ToolContext context, String before, String after) {
 }
 
 void _guardWholeEdit(
-  ToolContext context, String source, int start, int end, String replacement,
+  ToolContext context,
+  String source,
+  int start,
+  int end,
+  String replacement,
 ) {
-  if (!context.preserveExisting || source.substring(0, start).trim().isNotEmpty ||
+  if (!context.preserveExisting ||
+      source.substring(0, start).trim().isNotEmpty ||
       source.substring(end).trim().isNotEmpty) {
     return;
   }
   final original = source.trim();
   if (original.contains('\n') && !replacement.contains(original)) {
-    final keepsRoutes = _httpRoute.hasMatch(source) &&
+    final keepsRoutes =
+        _httpRoute.hasMatch(source) &&
         _lostRoute(source, replacement) == null &&
         !_lostRun(source, replacement);
     if (!keepsRoutes) {
@@ -619,23 +929,34 @@ void _guardWholeEdit(
 
 Tool _editLines() => Tool(
   name: 'edit_lines',
-  description: 'Replace a small inclusive range of numbered lines from the '
+  description:
+      'Replace a small inclusive range of numbered lines from the '
       'last read in this turn. Use when copying oldString is difficult. '
       'Preserve indentation. To insert, include the original lines and add '
       'the new code after them.',
-  parameters: _object({
-    'path': {'type': 'string'},
-    'startLine': {'type': 'integer', 'minimum': 1},
-    'endLine': {'type': 'integer', 'minimum': 1},
-    'content': {'type': 'string', 'description': 'Replacement lines without numbers'},
-  }, ['path', 'startLine', 'endLine', 'content']),
+  parameters: _object(
+    {
+      'path': {'type': 'string'},
+      'startLine': {'type': 'integer', 'minimum': 1},
+      'endLine': {'type': 'integer', 'minimum': 1},
+      'content': {
+        'type': 'string',
+        'description': 'Replacement lines without numbers',
+      },
+    },
+    ['path', 'startLine', 'endLine', 'content'],
+  ),
   execute: (input, context) async {
     final path = input['path'];
     final start = input['startLine'];
     final end = input['endLine'];
     final content = input['content'];
-    if (path is! String || start is! int || end is! int ||
-        start < 1 || end < start || content is! String) {
+    if (path is! String ||
+        start is! int ||
+        end is! int ||
+        start < 1 ||
+        end < start ||
+        content is! String) {
       throw const ToolFailure('Expected path, startLine, endLine and content.');
     }
     context.assertCanMutate(path);
@@ -653,15 +974,23 @@ Tool _editLines() => Tool(
       );
     }
     if (window == null || start < window.start || end > window.end) {
-      throw ToolFailure('Read lines $start through $end of $path first.',
-          needsFreshRead: true);
+      throw ToolFailure(
+        'Read lines $start through $end of $path first.',
+        needsFreshRead: true,
+      );
     }
     if (sha256.convert(raw).toString() != window.digest) {
-      throw ToolFailure('File changed since read: $path. Read it again.',
-          needsFreshRead: true);
+      throw ToolFailure(
+        'File changed since read: $path. Read it again.',
+        needsFreshRead: true,
+      );
     }
-    final from = lines.take(start - 1).fold<int>(0, (n, line) => n + line.length + 1);
-    final until = lines.take(end).fold<int>(0, (n, line) => n + line.length + 1);
+    final from = lines
+        .take(start - 1)
+        .fold<int>(0, (n, line) => n + line.length + 1);
+    final until = lines
+        .take(end)
+        .fold<int>(0, (n, line) => n + line.length + 1);
     final hasNewline = until <= text.length;
     final old = text.substring(from, math.min(until, text.length));
     final eol = _lineEnding(old, _lineEnding(text, '\n'));
@@ -669,34 +998,43 @@ Tool _editLines() => Tool(
     if (replacement.isNotEmpty && hasNewline && !replacement.endsWith('\n')) {
       replacement += eol;
     }
-    if (old == replacement) return ToolResult('No change in $path.');
+    if (old == replacement) {
+      return _finishMutation(context, path, 'No change in $path.');
+    }
     _guardWholeEdit(context, text, from, from + old.length, replacement);
     var output = text.replaceRange(from, from + old.length, replacement);
     output = _keepPreservedRoutes(context, text, output, () {
       final at = _safeInsertIndex(text, from + old.length);
       return _insertKeepingOriginal(text, at, replacement);
     });
-    final bom = raw.length >= 3 && raw[0] == 239 && raw[1] == 187 && raw[2] == 191;
+    final bom =
+        raw.length >= 3 && raw[0] == 239 && raw[1] == 187 && raw[2] == 191;
     context.checkActive();
     await file.writeAsBytes([if (bom) ...raw.take(3), ...utf8.encode(output)]);
-    return ToolResult('Updated $path lines $start–$end. Read again before another range edit.');
+    return _finishMutation(context, path, 'Updated $path lines $start–$end.');
   },
 );
 
 Tool _append() => Tool(
   name: 'append',
-  description: 'Add new lines to the end of an existing text file, preserving '
+  description:
+      'Add new lines to the end of an existing text file, preserving '
       'its contents. Pass only the new code. For insertion inside a function '
       'or HTML element use edit instead.',
-  parameters: _object({
-    'path': {'type': 'string'},
-    'content': {'type': 'string', 'description': 'Only the new lines'},
-  }, ['path', 'content']),
+  parameters: _object(
+    {
+      'path': {'type': 'string'},
+      'content': {'type': 'string', 'description': 'Only the new lines'},
+    },
+    ['path', 'content'],
+  ),
   execute: (input, context) async {
     final path = input['path'];
     final content = input['content'];
-    if (path is! String || path.isEmpty ||
-        content is! String || content.trim().isEmpty) {
+    if (path is! String ||
+        path.isEmpty ||
+        content is! String ||
+        content.trim().isEmpty) {
       throw const ToolFailure('Provide a path and non-empty content.');
     }
     context.assertCanMutate(path);
@@ -707,14 +1045,22 @@ Tool _append() => Tool(
     final eol = current.contains('\r\n') ? '\r\n' : '\n';
     final lines = content.replaceAll('\r\n', '\n').replaceAll('\n', eol);
     if (current == lines || current.endsWith('$eol$lines')) {
-      return ToolResult('Already appended to $path. No changes.',
-          metadata: {'unchangedWritePath': file.path});
+      return ToolResult(
+        'Already appended to $path. No changes.',
+        metadata: {'unchangedWritePath': file.path},
+      );
     }
-    final separator = current.isEmpty || current.endsWith('\n') ||
-        lines.startsWith(eol) ? '' : eol;
+    final separator =
+        current.isEmpty || current.endsWith('\n') || lines.startsWith(eol)
+        ? ''
+        : eol;
     context.checkActive();
     await file.writeAsString('$separator$lines', mode: FileMode.append);
-    return ToolResult('Appended to $path. Earlier content preserved.');
+    return _finishMutation(
+      context,
+      path,
+      'Appended to $path. Earlier content preserved.',
+    );
   },
 );
 
@@ -723,10 +1069,16 @@ Tool _write() => Tool(
   description:
       'Create a new file with complete contents. For existing files read first '
       'and use edit or append. Previously modified files are protected.',
-  parameters: _object({
-    'path': {'type': 'string', 'description': 'Path to the file to write to'},
-    'content': {'type': 'string', 'description': 'Content to write to the file'},
-  }, ['path', 'content']),
+  parameters: _object(
+    {
+      'path': {'type': 'string', 'description': 'Path to the file to write to'},
+      'content': {
+        'type': 'string',
+        'description': 'Content to write to the file',
+      },
+    },
+    ['path', 'content'],
+  ),
   execute: (input, context) async {
     final path = '${input['path'] ?? ''}';
     final content = '${input['content'] ?? ''}';
@@ -742,11 +1094,13 @@ Tool _write() => Tool(
     var output = content;
     if (existed) {
       final head = await file.openRead(0, 3).expand((c) => c).toList();
-      final hadBom = head.length >= 3 &&
+      final hadBom =
+          head.length >= 3 &&
           head[0] == 0xef &&
           head[1] == 0xbb &&
           head[2] == 0xbf;
-      if (hadBom && !content.startsWith('\u{FEFF}')) output = '\u{FEFF}$content';
+      if (hadBom && !content.startsWith('\u{FEFF}'))
+        output = '\u{FEFF}$content';
     }
     final bytes = utf8.encode(output);
     if (existed && await file.length() == bytes.length) {
@@ -766,6 +1120,9 @@ Tool _write() => Tool(
         'After reading the file in this turn, write may replace it.',
       );
     }
+    if (existed && context.lastRead != null) {
+      _assertCurrentRead(context, path, await file.readAsBytes());
+    }
     if (existed) {
       _guardPreservedRoutes(context, await file.readAsString(), content);
     }
@@ -784,7 +1141,9 @@ Tool _write() => Tool(
     } on IOException catch (e) {
       throw ToolFailure('Cannot write file $path: $e');
     }
-    return ToolResult(
+    return _finishMutation(
+      context,
+      path,
       '${existed ? 'Wrote' : 'Created'} file successfully: $path',
     );
   },
@@ -820,7 +1179,8 @@ List<_Match> _findLineOccurrences(
   final trailingNewline = search.endsWith('\n');
   final expected = search.split('\n');
   if (trailingNewline) expected.removeLast();
-  final lines = <({int start, int end, String text, int contentEnd, bool newline})>[];
+  final lines =
+      <({int start, int end, String text, int contentEnd, bool newline})>[];
   final matches = RegExp(r'[^\n]*(?:\n|$)').allMatches(content);
   for (final match in matches) {
     final raw = match.group(0)!;
@@ -840,8 +1200,12 @@ List<_Match> _findLineOccurrences(
     final actual = lines.sublist(index, index + expected.length);
     var ok = true;
     for (var i = 0; i < expected.length; i++) {
-      final actualLine = ignoreIndent ? actual[i].text.trim() : actual[i].text.trimRight();
-      final expectedLine = ignoreIndent ? expected[i].trim() : expected[i].trimRight();
+      final actualLine = ignoreIndent
+          ? actual[i].text.trim()
+          : actual[i].text.trimRight();
+      final expectedLine = ignoreIndent
+          ? expected[i].trim()
+          : expected[i].trimRight();
       if (_normalizeForMatch(actualLine) != _normalizeForMatch(expectedLine)) {
         ok = false;
         break;
@@ -962,17 +1326,25 @@ int _countBefore(List<int> positions, int offset) {
 
 // Some models copy a nested block as if it were top-level. Accept only
 // a single whole block where the same prefix was lost from every line.
-({ _Match match, String replacement })? _indentedBlock(
-  String text, String search, String replacement,
+({_Match match, String replacement})? _indentedBlock(
+  String text,
+  String search,
+  String replacement,
 ) {
   final lines = search.split('\n');
-  if (lines.length < 2 || lines.first.trim().isEmpty ||
+  if (lines.length < 2 ||
+      lines.first.trim().isEmpty ||
       lines.last.trim().isEmpty) {
     return null;
   }
-  final first = RegExp('^([ \\t]+)${RegExp.escape(lines.first)}\$', multiLine: true);
-  String indent(String value, String prefix) => value.split('\n')
-      .map((line) => line.isEmpty ? '' : '$prefix$line').join('\n');
+  final first = RegExp(
+    '^([ \\t]+)${RegExp.escape(lines.first)}\$',
+    multiLine: true,
+  );
+  String indent(String value, String prefix) => value
+      .split('\n')
+      .map((line) => line.isEmpty ? '' : '$prefix$line')
+      .join('\n');
   ({_Match match, String replacement})? result;
   for (final m in first.allMatches(text)) {
     final prefix = m[1]!;
@@ -992,8 +1364,11 @@ int _countBefore(List<int> positions, int offset) {
 /// Matches against the LF view Read shows the model, then maps offsets back
 /// to the source, so CRLF and mixed endings neither block matches nor leak
 /// into untouched regions. Ported from opencode's edit.ts matchView.
-({List<_Match> matches, _ReplaceFn replace})
-_matchView(String source, String oldString, String newString) {
+({List<_Match> matches, _ReplaceFn replace}) _matchView(
+  String source,
+  String oldString,
+  String newString,
+) {
   final view = source.replaceAll(_crlf, '\n');
   final removed = <int>[];
   var index = 0;
@@ -1011,7 +1386,9 @@ _matchView(String source, String oldString, String newString) {
   final trailing = exact.isNotEmpty || unicode.isNotEmpty
       ? const <_Match>[]
       : _findLineOccurrences(view, search);
-  var tier = exact.isNotEmpty ? exact : (unicode.isNotEmpty ? unicode : trailing);
+  var tier = exact.isNotEmpty
+      ? exact
+      : (unicode.isNotEmpty ? unicode : trailing);
   if (tier.isEmpty) {
     final nested = _indentedBlock(view, search, replacement);
     if (nested != null) {
@@ -1044,7 +1421,8 @@ _matchView(String source, String oldString, String newString) {
 Tool _edit() => Tool(
   name: 'edit',
   description:
-      'Edit the contents of a file by finding and replacing exact text. When '
+      'Edit the contents of a file by finding and replacing exact text. Read '
+      'the file first; the current contents must still match that read. When '
       'editing text from Read output, preserve the exact indentation (tabs or '
       'spaces) and omit the line-number prefix, such as `1: `. Never include '
       'the prefix in oldString or newString. Write line breaks as \\n; the '
@@ -1055,23 +1433,26 @@ Tool _edit() => Tool(
       'must identify a UNIQUE location. Multiple matches FAIL unless '
       'replaceAll is true. Add more surrounding context to disambiguate, or '
       'set replaceAll to true to replace every occurrence.',
-  parameters: _object({
-    'path': {'type': 'string', 'description': 'File to edit'},
-    'oldString': {
-      'type': 'string',
-      'description': 'Exact text to find and replace',
+  parameters: _object(
+    {
+      'path': {'type': 'string', 'description': 'File to edit'},
+      'oldString': {
+        'type': 'string',
+        'description': 'Exact text to find and replace',
+      },
+      'newString': {
+        'type': 'string',
+        'description':
+            'Text to replace oldString with (must differ from oldString)',
+      },
+      'replaceAll': {
+        'type': 'boolean',
+        'description':
+            'Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false.',
+      },
     },
-    'newString': {
-      'type': 'string',
-      'description':
-          'Text to replace oldString with (must differ from oldString)',
-    },
-    'replaceAll': {
-      'type': 'boolean',
-      'description':
-          'Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false.',
-    },
-  }, ['path', 'oldString', 'newString']),
+    ['path', 'oldString', 'newString'],
+  ),
   execute: (input, context) async {
     final path = '${input['path'] ?? ''}';
     final oldString = '${input['oldString'] ?? ''}';
@@ -1102,10 +1483,9 @@ Tool _edit() => Tool(
       throw ToolFailure('Path is a directory, not a file: $path');
     }
     final raw = await file.readAsBytes();
-    final hasBom = raw.length >= 3 &&
-        raw[0] == 0xef &&
-        raw[1] == 0xbb &&
-        raw[2] == 0xbf;
+    _assertCurrentRead(context, path, raw);
+    final hasBom =
+        raw.length >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf;
     final source = utf8.decode(hasBom ? raw.sublist(3) : raw);
 
     // Strings that differ only in \r ask to change line endings themselves.
@@ -1124,9 +1504,10 @@ Tool _edit() => Tool(
 
     final replacements = matches.length;
     if (replacements == 0) {
-      final preview = source.length > 4000
-          ? '${source.substring(0, 4000)}\n[File truncated]'
-          : source;
+      final visible = source.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+      final preview = visible.length > 4000
+          ? '${visible.substring(0, 4000)}\n[File truncated]'
+          : visible;
       throw ToolFailure(
         'Could not find oldString in $path. It must match exactly, including '
         'whitespace and indentation. Use a short unique fragment from read, '
@@ -1169,8 +1550,8 @@ Tool _edit() => Tool(
         endingsOnly
             ? 'No changes to apply: $path already has those line endings.'
             : 'No changes to apply: the edit leaves $path unchanged. Line '
-                'endings follow the file; to change them, write \\r '
-                'explicitly in oldString or newString.',
+                  'endings follow the file; to change them, write \\r '
+                  'explicitly in oldString or newString.',
       );
     }
     try {
@@ -1184,7 +1565,9 @@ Tool _edit() => Tool(
     } on IOException catch (e) {
       throw ToolFailure('Cannot edit file $path: $e');
     }
-    return ToolResult(
+    return _finishMutation(
+      context,
+      path,
       'Edited $path ($replacements replacement${replacements == 1 ? '' : 's'})',
       metadata: {'replacements': replacements},
     );
@@ -1217,29 +1600,32 @@ Tool _shell() => Tool(
       'dedicated tools over shell commands when possible. When output is '
       'large, the full result is saved to a file and a truncated preview is '
       'returned.',
-  parameters: _object({
-    'command': {
-      'type': 'string',
-      'description': 'Shell command string to execute',
+  parameters: _object(
+    {
+      'command': {
+        'type': 'string',
+        'description': 'Shell command string to execute',
+      },
+      'workdir': {
+        'type': 'string',
+        'description':
+            'Working directory to execute the command in. Defaults to the project root.',
+      },
+      'timeout': {
+        'type': 'integer',
+        'description':
+            'Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to $_shellDefaultTimeoutMs.',
+      },
     },
-    'workdir': {
-      'type': 'string',
-      'description':
-          'Working directory to execute the command in. Defaults to the project root.',
-    },
-    'timeout': {
-      'type': 'integer',
-      'description':
-          'Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to $_shellDefaultTimeoutMs.',
-    },
-  }, ['command']),
+    ['command'],
+  ),
   execute: (input, context) async {
     final command = '${input['command'] ?? ''}';
     if (command.trim().isEmpty) {
       throw const ToolFailure('Command must not be empty.');
     }
-    final requestedWorkdir = input['workdir'] is String &&
-            (input['workdir'] as String).isNotEmpty
+    final requestedWorkdir =
+        input['workdir'] is String && (input['workdir'] as String).isNotEmpty
         ? input['workdir'] as String
         : null;
     var workdir = requestedWorkdir == null
@@ -1254,9 +1640,12 @@ Tool _shell() => Tool(
           'Ignored workdir $requestedWorkdir; command ran in the project root.';
     }
     if (!Directory(workdir).existsSync()) {
-      throw ToolFailure('Working directory does not exist: ${input['workdir']}');
+      throw ToolFailure(
+        'Working directory does not exist: ${input['workdir']}',
+      );
     }
-    final timeoutMs = (input['timeout'] as num?)?.toInt() ?? _shellDefaultTimeoutMs;
+    final timeoutMs =
+        (input['timeout'] as num?)?.toInt() ?? _shellDefaultTimeoutMs;
 
     context.checkActive();
     final process = await Process.start(
@@ -1345,7 +1734,8 @@ RegExp _globToRegExp(String pattern) {
     if (char == '*') {
       if (i + 1 < pattern.length && pattern[i + 1] == '*') {
         // `**/` crosses directories; bare `**` matches everything.
-        if (i + 2 < pattern.length && (pattern[i + 2] == '/' || pattern[i + 2] == '\\')) {
+        if (i + 2 < pattern.length &&
+            (pattern[i + 2] == '/' || pattern[i + 2] == '\\')) {
           buffer.write('(?:[^/\\\\]*[/\\\\])*');
           i += 3;
         } else {
@@ -1411,31 +1801,37 @@ Tool _glob() => Tool(
   name: 'glob',
   description:
       'Search file paths using a glob pattern (examples: "**/*.ts", "src/**/*.tsx").',
-  parameters: _object({
-    'pattern': {
-      'type': 'string',
-      'description': 'Glob pattern to match files against',
+  parameters: _object(
+    {
+      'pattern': {
+        'type': 'string',
+        'description': 'Glob pattern to match files against',
+      },
+      'path': {
+        'type': 'string',
+        'description': 'Directory to search. Defaults to the project root.',
+      },
+      'hidden': {
+        'type': 'boolean',
+        'description': 'Include hidden files and directories (default: false).',
+      },
+      'limit': {
+        'type': 'integer',
+        'description':
+            'Maximum number of matching files to return (default: $_searchLimit)',
+      },
     },
-    'path': {
-      'type': 'string',
-      'description':
-          'Directory to search. Defaults to the project root.',
-    },
-    'hidden': {
-      'type': 'boolean',
-      'description': 'Include hidden files and directories (default: false).',
-    },
-    'limit': {
-      'type': 'integer',
-      'description':
-          'Maximum number of matching files to return (default: $_searchLimit)',
-    },
-  }, ['pattern']),
+    ['pattern'],
+  ),
   execute: (input, context) async {
     final pattern = '${input['pattern'] ?? ''}';
     if (pattern.isEmpty) throw const ToolFailure('Pattern must not be empty.');
     final rawPath = input['path'];
-    final searchPath = rawPath is String && rawPath.isNotEmpty && rawPath != 'undefined' && rawPath != 'null'
+    final searchPath =
+        rawPath is String &&
+            rawPath.isNotEmpty &&
+            rawPath != 'undefined' &&
+            rawPath != 'null'
         ? rawPath
         : null;
     final resolved = context.resolve(searchPath ?? '.');
@@ -1448,7 +1844,10 @@ Tool _glob() => Tool(
       throw ToolFailure('Search path is not a directory: ${searchPath ?? '.'}');
     }
     final includeHidden = input['hidden'] == true;
-    final limit = math.max(1, (input['limit'] as num?)?.toInt() ?? _searchLimit);
+    final limit = math.max(
+      1,
+      (input['limit'] as num?)?.toInt() ?? _searchLimit,
+    );
     final matcher = _globToRegExp(pattern);
     final matches = <String>[];
     for (final entry in _walk(dir, includeHidden: includeHidden)) {
@@ -1480,37 +1879,40 @@ Tool _grep() => Tool(
       'matching. Use it to locate specific code, symbols, or text patterns, '
       'and narrow searches with `path` or `include`. Returns matching file '
       'paths, line numbers, and line previews.',
-  parameters: _object({
-    'pattern': {
-      'type': 'string',
-      'description':
-          'Regular expression or literal text to match in file contents.',
+  parameters: _object(
+    {
+      'pattern': {
+        'type': 'string',
+        'description':
+            'Regular expression or literal text to match in file contents.',
+      },
+      'path': {
+        'type': 'string',
+        'description':
+            'File or directory to search. Defaults to the project root.',
+      },
+      'include': {
+        'type': 'string',
+        'description':
+            'Glob pattern to filter files (for example, "*.js" or "*.{ts,tsx}")',
+      },
+      'literal': {
+        'type': 'boolean',
+        'description':
+            'Treat `pattern` as exact text instead of a regular expression (default: false).',
+      },
+      'caseSensitive': {
+        'type': 'boolean',
+        'description': 'Use case-sensitive matching (default: true).',
+      },
+      'limit': {
+        'type': 'integer',
+        'description':
+            'Maximum number of matching lines to return (default: $_searchLimit)',
+      },
     },
-    'path': {
-      'type': 'string',
-      'description':
-          'File or directory to search. Defaults to the project root.',
-    },
-    'include': {
-      'type': 'string',
-      'description':
-          'Glob pattern to filter files (for example, "*.js" or "*.{ts,tsx}")',
-    },
-    'literal': {
-      'type': 'boolean',
-      'description':
-          'Treat `pattern` as exact text instead of a regular expression (default: false).',
-    },
-    'caseSensitive': {
-      'type': 'boolean',
-      'description': 'Use case-sensitive matching (default: true).',
-    },
-    'limit': {
-      'type': 'integer',
-      'description':
-          'Maximum number of matching lines to return (default: $_searchLimit)',
-    },
-  }, ['pattern']),
+    ['pattern'],
+  ),
   execute: (input, context) async {
     final pattern = '${input['pattern'] ?? ''}';
     if (pattern.isEmpty) throw const ToolFailure('Pattern must not be empty.');
@@ -1520,9 +1922,7 @@ Tool _grep() => Tool(
     );
     final type = FileSystemEntity.typeSync(resolved.absolute);
     if (type == FileSystemEntityType.notFound) {
-      throw ToolFailure(
-        'Search path does not exist: ${rawPath ?? '.'}',
-      );
+      throw ToolFailure('Search path does not exist: ${rawPath ?? '.'}');
     }
     final caseSensitive = input['caseSensitive'] != false;
     final literal = input['literal'] == true;
@@ -1535,11 +1935,14 @@ Tool _grep() => Tool(
     } catch (e) {
       throw ToolFailure('Invalid regex pattern: $e');
     }
-    final include = input['include'] is String &&
-            (input['include'] as String).isNotEmpty
+    final include =
+        input['include'] is String && (input['include'] as String).isNotEmpty
         ? _globToRegExp(input['include'] as String)
         : null;
-    final limit = math.max(1, (input['limit'] as num?)?.toInt() ?? _searchLimit);
+    final limit = math.max(
+      1,
+      (input['limit'] as num?)?.toInt() ?? _searchLimit,
+    );
 
     final files = <({String path, File file})>[];
     if (type == FileSystemEntityType.directory) {
@@ -1548,11 +1951,17 @@ Tool _grep() => Tool(
         includeHidden: false,
       )) {
         if (entry.isDir) continue;
-        if (include != null && !include.hasMatch(entry.path.split(Platform.pathSeparator).last) &&
+        if (include != null &&
+            !include.hasMatch(entry.path.split(Platform.pathSeparator).last) &&
             !include.hasMatch(entry.path)) {
           continue;
         }
-        files.add((path: entry.path, file: File('${resolved.absolute}${Platform.pathSeparator}${entry.path}')));
+        files.add((
+          path: entry.path,
+          file: File(
+            '${resolved.absolute}${Platform.pathSeparator}${entry.path}',
+          ),
+        ));
       }
     } else {
       files.add((
@@ -1577,7 +1986,11 @@ Tool _grep() => Tool(
       final lines = content.split('\n');
       for (var i = 0; i < lines.length; i++) {
         if (matcher.hasMatch(lines[i])) {
-          matches.add((path: entry.path, line: i + 1, text: lines[i].trimRight()));
+          matches.add((
+            path: entry.path,
+            line: i + 1,
+            text: lines[i].trimRight(),
+          ));
           if (matches.length > limit) {
             truncated = true;
             break;
