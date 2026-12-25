@@ -19,23 +19,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Read Google Play version from pubspec.yaml
-        shell: bash
-        run: |
-          set -euo pipefail
-          ruby -ryaml - <<'RUBY'
-          version = YAML.safe_load(File.read('pubspec.yaml')).fetch('version').to_s
-          match = /\A(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\+([1-9]\d{0,9})\z/.match(version)
-          unless match && match[2].to_i <= 2100000000
-            abort '::error file=pubspec.yaml::Expected version x.y.z+N with N between 1 and 2100000000'
-          end
-          File.open(ENV.fetch('GITHUB_ENV'), 'a') do |env|
-            env.puts "PLAY_VERSION_NAME=#{match[1]}"
-            env.puts "PLAY_VERSION_CODE=#{match[2]}"
-          end
-          puts "Google Play version #{version}"
-          RUBY
-
       - name: Validate publishing secrets
         shell: bash
         env:
@@ -58,6 +41,19 @@ jobs:
           if key.get('type') != 'service_account' or not key.get('client_email') or not key.get('private_key'):
               raise SystemExit('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON must contain a service account JSON key')
           PY
+
+      - name: Set up Ruby for Play API
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+
+      - name: Install Google Auth
+        run: gem install googleauth --version 1.15.1 --no-document
+
+      - name: Resolve next Google Play version
+        env:
+          PLAY_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: ruby tool/google_play_version.rb
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -101,11 +97,16 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Verify agent project file check
+        run: flutter test --no-pub test/opencode_project_writes_test.dart
+
       - name: Build signed release AAB
         shell: bash
         run: |
           set -euo pipefail
-          flutter build appbundle --release --build-name "$PLAY_VERSION_NAME" --build-number "$PLAY_VERSION_CODE"
+          flutter build appbundle --release \
+            --build-name "$PLAY_VERSION_NAME" --build-number "$PLAY_VERSION_CODE" \
+            --dart-define="TAMTOOT_BUILD_VERSION=$PLAY_VERSION_NAME+$PLAY_VERSION_CODE"
           bundle=build/app/outputs/bundle/release/app-release.aab
           test -f "$bundle"
           jarsigner -verify "$bundle"

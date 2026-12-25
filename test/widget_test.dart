@@ -19,6 +19,22 @@ import 'package:tamtoot/core/filesystem/filesystem.dart';
 import 'package:tamtoot/platform/ssh_secrets/native_ssh_secrets.dart';
 
 void main() {
+  const buildVersion = String.fromEnvironment('TAMTOOT_BUILD_VERSION');
+  if (buildVersion.isNotEmpty) {
+    testWidgets('toolbar shows the published build version', (tester) async {
+      final session = await testSession();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [sessionProvider.overrideWithValue(session)],
+          child: const TamtootApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('FOUNDATION  $buildVersion'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
   testWidgets('Clear Output keeps previously polled agent events cleared', (tester) async {
     final session = await testSession();
     await tester.pumpWidget(

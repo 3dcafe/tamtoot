@@ -237,6 +237,7 @@ void main() {
       expect(sent.map((t) => t['function']['name']), [
         'read',
         'write',
+        'mkdir',
         'edit',
         'edit_lines',
         'append',

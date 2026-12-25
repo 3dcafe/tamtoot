@@ -4,7 +4,7 @@ import 'config.dart';
 import 'mcp.dart';
 import 'runner.dart';
 import 'session.dart';
-import 'tools.dart' show closeCodeGraph, defaultTools, ToolContext;
+import 'tools.dart' show closeCodeGraph, defaultTools, ReadWindow, ToolContext;
 
 export 'runner.dart' show AgentMode;
 
@@ -39,15 +39,27 @@ class OpencodeEngine {
       final file = File.fromUri(dir.uri.resolve('probe.txt'));
       try {
         final tools = defaultTools();
+        ReadWindow? lastRead;
         Future<void> run(String name, Map<String, dynamic> args) async {
           stage = name;
-          await tools.firstWhere((tool) => tool.name == name).execute(
+          final result = await tools.firstWhere((tool) => tool.name == name).execute(
             {'path': path, ...args},
-            ToolContext(root: projectRoot, sessionId: 'probe', callId: name),
+            ToolContext(
+              root: projectRoot,
+              sessionId: 'probe',
+              callId: name,
+              lastRead: lastRead,
+            ),
           );
+          if (name == 'read') {
+            lastRead = result.metadata['readWindow'] as ReadWindow?;
+          } else {
+            lastRead = null;
+          }
         }
 
         await run('write', {'content': 'привет мир'});
+        await run('read', {});
         await run('edit', {'oldString': 'мир', 'newString': 'Tamtoot'});
         await run('read', {});
         if (await file.readAsString() != 'привет Tamtoot') {

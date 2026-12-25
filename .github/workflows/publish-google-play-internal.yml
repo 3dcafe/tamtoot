@@ -1,0 +1,153 @@
+name: Publish Google Play internal testing
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: 'Optional versionCode override. Leave blank for automatic numbering.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialize edits for the same Play app across both workflows.
+  group: google-play-production
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish internal test AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate publishing secrets
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PLAY_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD PLAY_JSON; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing publishing secret: $name"
+              exit 1
+            fi
+          done
+          python3 - <<'PY'
+          import json, os
+          key = json.loads(os.environ['PLAY_JSON'])
+          if key.get('type') != 'service_account' or not key.get('client_email') or not key.get('private_key'):
+              raise SystemExit('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON must contain a service account JSON key')
+          PY
+
+      - name: Set up Ruby for Play API
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+
+      - name: Install Google Auth
+        run: gem install googleauth --version 1.15.1 --no-document
+
+      - name: Resolve next Google Play version
+        env:
+          PLAY_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+        run: ruby tool/google_play_version.rb
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.44.0'
+          cache: true
+
+      - name: Restore release signing key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          def escape(value):
+              return value.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t').replace(' ', '\\ ').replace('=', '\\=').replace(':', '\\:').replace('#', '\\#').replace('!', '\\!')
+          values = {
+              'storeFile': 'app/upload-keystore.jks',
+              'storePassword': os.environ['STORE_PASSWORD'],
+              'keyAlias': os.environ['KEY_ALIAS'],
+              'keyPassword': os.environ['KEY_PASSWORD'],
+          }
+          Path('android/key.properties').write_text(''.join(f'{key}={escape(value)}\n' for key, value in values.items()))
+          PY
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Verify agent project file check
+        run: flutter test --no-pub test/opencode_project_writes_test.dart
+
+      - name: Build signed release AAB
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter build appbundle --release \
+            --build-name "$PLAY_VERSION_NAME" --build-number "$PLAY_VERSION_CODE" \
+            --dart-define="TAMTOOT_BUILD_VERSION=$PLAY_VERSION_NAME+$PLAY_VERSION_CODE"
+          bundle=build/app/outputs/bundle/release/app-release.aab
+          test -f "$bundle"
+          jarsigner -verify "$bundle"
+          keytool -printcert -jarfile "$bundle" > "$RUNNER_TEMP/aab-certificate.txt"
+          if grep -qi 'CN=Android Debug' "$RUNNER_TEMP/aab-certificate.txt"; then
+            echo '::error::AAB was signed with the Android debug key'
+            exit 1
+          fi
+
+      - name: Save signed AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tamtoot-google-play-internal-aab
+          path: build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish to Google Play internal testing
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: dev.tamtoot.tamtoot
+          releaseFiles: build/app/outputs/bundle/release/app-release.aab
+          tracks: internal
+          status: completed
+          changesNotSentForReview: false
+
+      - name: Record tested bundle for manual promotion
+        shell: bash
+        run: |
+          echo "Internal testing only — $PLAY_VERSION_NAME (versionCode $PLAY_VERSION_CODE)." >> "$GITHUB_STEP_SUMMARY"
+          echo "After testing, select this versionCode from the library in Play Console when preparing production. Do not upload it again." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: rm -f android/key.properties android/app/upload-keystore.jks
