@@ -3,10 +3,6 @@ name: Publish Google Play internal testing
 on:
   workflow_dispatch:
     inputs:
-      test_label:
-        description: 'Show TEST in the toolbar. Uncheck if you plan to promote this AAB to production.'
-        type: boolean
-        default: true
       version_code:
         description: 'Optional versionCode override. Leave blank for automatic numbering.'
         required: false
@@ -117,7 +113,6 @@ jobs:
           set -euo pipefail
           flutter build appbundle --release \
             --build-name "$PLAY_VERSION_NAME" --build-number "$PLAY_VERSION_CODE" \
-            --dart-define="TAMTOOT_TEST_BUILD=${{ inputs.test_label }}" \
             --dart-define="TAMTOOT_BUILD_VERSION=$PLAY_VERSION_NAME+$PLAY_VERSION_CODE"
           bundle=build/app/outputs/bundle/release/app-release.aab
           test -f "$bundle"
@@ -150,11 +145,7 @@ jobs:
         shell: bash
         run: |
           echo "Internal testing only — $PLAY_VERSION_NAME (versionCode $PLAY_VERSION_CODE)." >> "$GITHUB_STEP_SUMMARY"
-          if [[ "${{ inputs.test_label }}" == "true" ]]; then
-            echo "TEST label enabled. Promoting this AAB will retain the label in production." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "After testing, select this versionCode from the library in Play Console when preparing production. Do not upload it again." >> "$GITHUB_STEP_SUMMARY"
-          fi
+          echo "After testing, select this versionCode from the library in Play Console when preparing production. Do not upload it again." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove signing material
         if: always()
