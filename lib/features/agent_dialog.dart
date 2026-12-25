@@ -255,7 +255,7 @@ class _AgentPanelState extends State<AgentPanel> {
       }
       if (_busy && !running && _mode == AgentMode.agent) {
         final lastUser = entries.lastIndexWhere((entry) => entry.role == 'user');
-        final counts = {'read': 0, 'write': 0, 'edit': 0, 'append': 0};
+        final counts = {'read': 0, 'write': 0, 'edit': 0, 'append': 0, 'mkdir': 0};
         var failures = 0;
         for (final entry in entries.skip(lastUser + 1)) {
           for (final block in entry.blocks) {
@@ -267,7 +267,7 @@ class _AgentPanelState extends State<AgentPanel> {
         }
         widget.session.log(
           'Agent file calls: read=${counts['read']}, write=${counts['write']}, '
-          'edit=${counts['edit']}, append=${counts['append']}, failed=$failures',
+          'edit=${counts['edit']}, append=${counts['append']}, mkdir=${counts['mkdir']}, failed=$failures',
         );
       }
       setState(() {
@@ -460,7 +460,7 @@ class _AgentPanelState extends State<AgentPanel> {
           historical: historical,
         );
       } else if (block.kind == 'tool' && block.status == 'completed' &&
-          const {'write', 'edit', 'edit_lines', 'append'}.contains(block.text)) {
+          const {'write', 'edit', 'edit_lines', 'append', 'mkdir'}.contains(block.text)) {
         final fresh = widget.session.logAgentEvent(
           id, messageId, index,
           'Agent [${block.text}] completed: ${block.detail ?? ''}',

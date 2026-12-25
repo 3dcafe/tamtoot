@@ -116,7 +116,8 @@ If the API does not support native tool calls, output each tool call as a separa
 {"name": "write", "arguments": {"path": "filename", "content": "..."}}
 {"name": "read", "arguments": {"path": "filename"}}
 Each JSON object must be on a separate line. Do not combine multiple tool calls into one JSON object.
-'''.trim();
+'''
+      .trim();
 }
 
 /// Exponential retry policy, ported from model-retry.ts: 2 s base, 10 s cap
@@ -261,6 +262,136 @@ LlmToolCall? _textWrite(String text, String task, String id) {
     return null;
   }
   return LlmToolCall(id: id, name: 'write', arguments: args);
+}
+
+// Exact creation commands need no generated code. Keep the tool pipeline for
+// cancellation, permissions, history, and exclusive creation.
+LlmToolCall? _simpleCreation(String task, String id) {
+  final folder = RegExp(
+    r'^(?:(?:create|crete)\s+(?:(?:a|new\d*)\s+)*folder|создай\s+(?:новую\s+)?папку)\s+([\p{L}\p{N}_-]+)\/?[.!]?$',
+    caseSensitive: false,
+    unicode: true,
+  ).firstMatch(task.trim());
+  if (folder != null) {
+    return LlmToolCall(id: id, name: 'mkdir', arguments: {'path': folder[1]});
+  }
+  if (!RegExp(
+    r'^(?:create\s+(?:(?:a|new)\s+)*(?:file\s+)?index(?:\.|\s+)html(?:\s+file)?|создай\s+(?:новый\s+)?(?:файл\s+)?index(?:\.|\s+)html)[.!]?$',
+    caseSensitive: false,
+  ).hasMatch(task.trim())) {
+    return null;
+  }
+  return LlmToolCall(
+    id: id,
+    name: 'write',
+    arguments: {
+      'path': 'index.html',
+      'content':
+          '<!doctype html>\n<html>\n<head>\n  <meta charset="utf-8">\n'
+          '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+          '  <title>Index</title>\n</head>\n<body>\n</body>\n</html>\n',
+    },
+  );
+}
+
+typedef _CreationTarget = ({String name, String path, String? literal});
+
+_CreationTarget? _creationTarget(String task, LlmToolCall? simple) {
+  if (simple != null) {
+    return (
+      name: simple.name,
+      path: simple.arguments['path'] as String,
+      literal: null,
+    );
+  }
+  final match = RegExp(
+    r'^(?:create\s+(?:a\s+)?(?:new\s+)?file|создай\s+(?:новый\s+)?файл)\s+'
+    r'((?:[\p{L}\p{N}_-][\p{L}\p{N}_.-]*/)*[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\.\w+)'
+    r'(?:\s+(?:with (?:an? )?[\p{L}\p{N} _-]+|с текстом «([^»]+)»))?$',
+    caseSensitive: false,
+    unicode: true,
+  ).firstMatch(task.trim());
+  if (match == null) return null;
+  return (name: 'write', path: match[1]!, literal: match[2]);
+}
+
+// Some templates leak a second assistant turn after the JSON object.
+// Only accept one complete object for the exact, requested new target.
+LlmToolCall? _creationReply(String text, _CreationTarget target, String id) {
+  final raw = text
+      .trim()
+      .split(RegExp(r'\r?\n(?:```\s*)?assistant\s*\r?\n|\x08'))
+      .first;
+  final call = _parseTextToolCall(raw, {target.name}, id);
+  if (call == null || call.arguments['path'] != target.path) return null;
+  if (target.name == 'mkdir') return call.arguments.length == 1 ? call : null;
+  final content = call.arguments['content'];
+  if (content is! String ||
+      content.length > 131072 ||
+      call.arguments.length != 2 ||
+      (target.literal != null && target.literal != content.trim())) {
+    return null;
+  }
+  return call;
+}
+
+// Models may concatenate objects with spaces instead of newlines. Never
+// interpret a partial batch, an example in prose, or paths from older turns.
+List<LlmToolCall> _namedWrites(
+  String task,
+  String reply,
+  String Function() nextId,
+) {
+  final request = RegExp(
+    r'^(?:create(?:\s+new)?\s+files?|создай\s+(?:новые\s+)?файлы?)[:\s]+(.+)$',
+    caseSensitive: false,
+  ).firstMatch(task.trim());
+  if (request == null || reply.length > 131072) return [];
+  final paths = request[1]!.split(RegExp(r'\s*,\s*|\s+(?:and|и)\s+|\s+'));
+  if (paths.length > 12 ||
+      paths.toSet().length != paths.length ||
+      paths.any(
+        (p) => !RegExp(
+          r'^(?:[\p{L}\p{N}_-][\p{L}\p{N}_.-]*/)*[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\.\w+$',
+          unicode: true,
+        ).hasMatch(p),
+      )) {
+    return [];
+  }
+  final pending = paths.toSet();
+  final calls = <LlmToolCall>[];
+  var depth = 0, start = 0;
+  var quoted = false, escaped = false;
+  for (var i = 0; i < reply.length; i++) {
+    final ch = reply[i];
+    if (quoted) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '"') {
+        quoted = false;
+      }
+    } else if (ch == '{') {
+      if (depth++ == 0) start = i;
+    } else if (depth == 0) {
+      if (ch.trim().isNotEmpty) return [];
+    } else if (ch == '"') {
+      quoted = true;
+    } else if (ch == '}' && --depth == 0) {
+      final call = _parseTextToolCall(reply.substring(start, i + 1), {
+        'write',
+      }, nextId());
+      if (call == null ||
+          !pending.remove(call.arguments['path']) ||
+          call.arguments['content'] is! String ||
+          call.arguments.length != 2) {
+        return [];
+      }
+      calls.add(call);
+    }
+  }
+  return pending.isEmpty && depth == 0 ? calls : [];
 }
 
 // A prose completion is never a source of file contents. Only accept a
@@ -435,8 +566,9 @@ class SessionRunner {
         !skipLinks;
     if (hasLinks) {
       activeTools.add(web.tool);
-      if (web.repositories.urls.isNotEmpty)
+      if (web.repositories.urls.isNotEmpty) {
         activeTools.add(web.repositories.tool);
+      }
     }
     final inspectLink =
         hasLinks &&
@@ -465,6 +597,16 @@ class SessionRunner {
         }
       }
     }
+    final simple = mode == AgentMode.agent
+        ? _simpleCreation(task, _newId())
+        : null;
+    final candidate = mode == AgentMode.agent
+        ? _creationTarget(task, simple)
+        : null;
+    final target =
+        candidate != null && activeTools.any((t) => t.name == candidate.name)
+        ? candidate
+        : null;
     final canEdit = activeTools.any((tool) => tool.name == 'edit');
     final turnTimer = Stopwatch()..start();
     var groundingRetried = false;
@@ -555,9 +697,12 @@ class SessionRunner {
         final transcript = _transcript(
           session.messages,
           activeTools,
-          fileReminder: (canEdit ? files.reminder : '') + review.reminder,
+          fileReminder: target == null
+              ? (canEdit ? files.reminder : '') + review.reminder
+              : '\nUse exactly one ${target.name} tool call. Exact project-relative path: ${jsonEncode(target.path)}. '
+                    'No other files. Do not output an assistant message after the call.',
           currentTurnIndex: turnStart - 1,
-          omitEarlierTurns: omitEarlierTurns,
+          omitEarlierTurns: omitEarlierTurns || target != null,
         );
         if (stepLimitReached) {
           // Ported from runner/llm.ts: the boundary prompt rides as an
@@ -607,8 +752,16 @@ class SessionRunner {
             );
           }
         }
-        final readingRequestedFiles = calls.isNotEmpty;
-        String finish = readingRequestedFiles ? 'tool-calls' : 'unknown';
+        final direct =
+            step == 1 &&
+                !maxStepsEntered &&
+                mode == AgentMode.agent &&
+                _builtins
+            ? simple
+            : null;
+        if (direct != null) calls.add(direct);
+        final prefilled = calls.isNotEmpty;
+        String finish = prefilled ? 'tool-calls' : 'unknown';
         var outputStarted = false;
         LlmException? failure;
         final retry = RetryPolicy();
@@ -617,14 +770,14 @@ class SessionRunner {
         // output re-run the attempt after the policy delay. The subscription
         // is cancelable so abort interrupts a stalled stream immediately,
         // mirroring fiber interruption in opencode's step.ts.
-        while (!readingRequestedFiles) {
+        while (!prefilled) {
           if (cancelled) break;
           failure = null;
           final stream = _client.stream(request);
           final done = Completer<void>();
           final subscription = stream.listen(
             (event) {
-              if (cancelled) return;
+              if (cancelled || done.isCompleted) return;
               switch (event) {
                 case LlmTextDelta(:final text):
                   outputStarted = true;
@@ -633,6 +786,18 @@ class SessionRunner {
                     assistant.parts.add(textPart!);
                   }
                   textPart!.text += text;
+                  // A single, explicitly named creation is complete once the
+                  // provider has emitted its validated object. Some templates
+                  // stream control characters indefinitely after that point.
+                  if (target != null &&
+                      !changed &&
+                      calls.isEmpty &&
+                      text.contains('}') &&
+                      _creationReply(textPart!.text, target, '') != null) {
+                    finish = 'stop';
+                    done.complete();
+                    return;
+                  }
                   livePersist();
                 case LlmReasoningDelta(:final text):
                   if (reasoningPart == null) {
@@ -722,8 +887,9 @@ class SessionRunner {
           // Calls in an interrupted response were never executed. Remove
           // their pending entries before asking the model to continue.
           assistant.parts.removeWhere((part) => part is ToolPart);
-          if (textPart?.text.trim().isEmpty ?? true)
+          if (textPart?.text.trim().isEmpty ?? true) {
             assistant.diagnostic = true;
+          }
           _appendSyntheticUser(session, _continueAfterIncompleteStream);
           await store.persist(session);
           continue;
@@ -759,6 +925,23 @@ class SessionRunner {
           return;
         }
 
+        final createOnly = <LlmToolCall>{?direct};
+        LlmToolCall? exact = direct;
+        if (target != null &&
+            !maxStepsEntered &&
+            direct == null &&
+            !changed &&
+            calls.isEmpty &&
+            finish == 'stop' &&
+            textPart != null) {
+          exact = _creationReply(textPart!.text, target, _newId());
+          if (exact != null) {
+            assistant.parts.remove(textPart);
+            calls.add(exact);
+            createOnly.add(exact);
+            finish = 'tool-calls';
+          }
+        }
         LlmToolCall? recoveredWrite;
         var literal = false;
         if (mode == AgentMode.agent &&
@@ -785,7 +968,16 @@ class SessionRunner {
           final reply = textPart!.text
               .replaceAll(RegExp(r'</?tool_call>', caseSensitive: false), '')
               .trim();
-          var recovered = _textWrite(reply, task, _newId());
+          final batch = _namedWrites(task, textPart!.text.trim(), _newId);
+          if (batch.isNotEmpty && actions + batch.length <= _maxSteps) {
+            assistant.parts.remove(textPart);
+            createOnly.addAll(batch);
+            calls.addAll(batch);
+            finish = 'tool-calls';
+          }
+          var recovered = batch.isEmpty
+              ? _textWrite(reply, task, _newId())
+              : null;
           if (recovered == null &&
               actions == 0 &&
               !reply.contains('{') &&
@@ -849,7 +1041,8 @@ class SessionRunner {
               .any(
                 (part) =>
                     part.state.status == 'completed' &&
-                    ((part.tool == 'read' &&
+                    (part.tool == 'mkdir' ||
+                        (part.tool == 'read' &&
                             (part.state.output ?? '').startsWith(
                               'Read file ',
                             )) ||
@@ -896,6 +1089,7 @@ class SessionRunner {
                         .any(
                           (message) => message.parts.whereType<ToolPart>().any(
                             (part) =>
+                                part.tool == 'mkdir' ||
                                 part.tool == 'read' ||
                                 _mutations.contains(part.tool),
                           ),
@@ -1119,6 +1313,18 @@ class SessionRunner {
             }
             // File payloads must be applied verbatim, including repeated code.
             // Truncating an edit can also change which text it matches.
+            if (target != null &&
+                (_mutations.contains(call.name) || call.name == 'mkdir')) {
+              if (call.name != target.name ||
+                  call.arguments['path'] != target.path ||
+                  (target.literal != null &&
+                      call.arguments['content'] != target.literal)) {
+                throw ToolFailure(
+                  'Use only ${target.name} for ${target.path} as requested.',
+                );
+              }
+              createOnly.add(call);
+            }
             final sanitizedArgs = <String, dynamic>{};
             for (final entry in call.arguments.entries) {
               final value = entry.value;
@@ -1197,7 +1403,9 @@ class SessionRunner {
                 root: root,
                 sessionId: session.id,
                 callId: call.id,
-                createOnly: identical(call, recoveredWrite),
+                createOnly:
+                    createOnly.contains(call) ||
+                    identical(call, recoveredWrite),
                 lastRead: windows[fileKey],
                 review: review,
                 preserveExisting:
@@ -1223,11 +1431,13 @@ class SessionRunner {
               windows.remove(fileKey);
               if (window is ReadWindow) windows[fileKey] = window;
             }
+            if (call.name == 'mkdir') changed = true;
             if (_mutations.contains(call.name)) {
               windows.remove(fileKey);
               final window = result.metadata['readWindow'];
-              if (fileKey != null && window is ReadWindow)
+              if (fileKey != null && window is ReadWindow) {
                 windows[fileKey] = window;
+              }
               changed = true;
               files.remember(sanitizedArgs['path']);
             }
@@ -1318,6 +1528,20 @@ class SessionRunner {
               ..error = 'Tool failed: $e';
           }
           if (cancelled) return;
+          if (exact != null && identical(call, exact)) {
+            final path = call.arguments['path'];
+            assistant.parts.add(
+              TextPart(
+                part.state.status == 'completed'
+                    ? (call.name == 'mkdir'
+                          ? 'Папка `$path` готова.'
+                          : 'Файл `$path` создан.')
+                    : 'Не удалось создать `$path`. ${part.state.error}',
+              ),
+            );
+            assistant.finish = 'stop';
+            return;
+          }
           if (literal && identical(call, recoveredWrite)) {
             final path = call.arguments['path'];
             assistant.parts.add(
@@ -1495,7 +1719,9 @@ class SessionRunner {
             ? (part.state.output ?? '')
             : 'Error: ${part.state.error ?? 'unknown error'}';
         if (completed &&
-            (part.tool == 'read' || part.tool == 'shell') &&
+            (part.tool == 'mkdir' ||
+                part.tool == 'read' ||
+                part.tool == 'shell') &&
             output.length > 200 &&
             !seenOutputs.add((part.tool, output))) {
           output =

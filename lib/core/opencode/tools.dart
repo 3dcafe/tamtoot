@@ -175,6 +175,7 @@ typedef _ReplaceFn = String Function(_Match);
 List<Tool> defaultTools() => [
   _read(),
   _write(),
+  _mkdir(),
   _edit(),
   _editLines(),
   _append(),
@@ -1064,6 +1065,42 @@ Tool _append() => Tool(
   },
 );
 
+Future<void> _checkCreationPath(ToolContext context, String path) async {
+  context.assertCanMutate(path);
+  var current = context.root;
+  for (final segment in path.split(RegExp(r'[/\\]'))) {
+    if (segment.isEmpty || segment.startsWith('.') || segment.contains(':')) {
+      throw ToolFailure('Invalid creation path: $path');
+    }
+    current = '$current${Platform.pathSeparator}$segment';
+    if (await FileSystemEntity.type(current, followLinks: false) ==
+        FileSystemEntityType.link) {
+      throw ToolFailure('Refusing to create through a symbolic link: $path');
+    }
+  }
+}
+
+Tool _mkdir() => Tool(
+  name: 'mkdir',
+  description: 'Create a project-relative directory without adding files.',
+  parameters: _object(
+    {
+      'path': {'type': 'string'},
+    },
+    ['path'],
+  ),
+  execute: (input, context) async {
+    final path = input['path'];
+    if (path is! String) throw const ToolFailure('Expected a directory path.');
+    await _checkCreationPath(context, path);
+    context.checkActive();
+    final dir = Directory(context.resolve(path).absolute);
+    await dir.create(recursive: true);
+    if (!await dir.exists()) throw ToolFailure('Directory not found: $path');
+    return ToolResult('Directory ready: $path');
+  },
+);
+
 Tool _write() => Tool(
   name: 'write',
   description:
@@ -1086,6 +1123,7 @@ Tool _write() => Tool(
     final resolved = context.resolve(path);
     final file = File(resolved.absolute);
     final existed = file.existsSync();
+    if (context.createOnly) await _checkCreationPath(context, path);
     if (context.createOnly && existed) {
       throw ToolFailure('File already exists: $path');
     }
@@ -1099,8 +1137,9 @@ Tool _write() => Tool(
           head[0] == 0xef &&
           head[1] == 0xbb &&
           head[2] == 0xbf;
-      if (hadBom && !content.startsWith('\u{FEFF}'))
+      if (hadBom && !content.startsWith('\u{FEFF}')) {
         output = '\u{FEFF}$content';
+      }
     }
     final bytes = utf8.encode(output);
     if (existed && await file.length() == bytes.length) {

@@ -1,5 +1,6 @@
 // Focused regressions; no real model required. Live smoke: tool/agent_readme_diagnostic.dart.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -125,20 +126,24 @@ void main() {
           5: ('project_diff', {}),
           6: ('project_memory', {'key': 'ui', 'note': ''}),
         };
-        if (step == 4)
+        if (step == 4) {
           expect(request.messages.last.text, contains('+reset();'));
-        if (step == 5)
+        }
+        if (step == 5) {
           expect(
             request.messages.last.text,
             contains('Keep the reset handler'),
           );
-        if (step == 6)
+        }
+        if (step == 6) {
           expect(request.messages.last.text, contains('No tracked changes'));
-        if (step == 8)
+        }
+        if (step == 8) {
           expect(
             request.messages.last.text,
             isNot(contains('Keep the reset handler')),
           );
+        }
         final call = calls[step];
         if (call == null) return [LlmTextDelta('ok'), LlmFinish('stop')];
         return [
@@ -1085,6 +1090,141 @@ void main() {
       );
     });
   }
+
+  test('folder and spaced index request use only this turn', () async {
+    final client = ScriptClient((_) => [LlmFinish('stop')]);
+    final runner = SessionRunner(
+      root: root.path,
+      store: store,
+      config: config,
+      client: client,
+    );
+    await run(runner, 'Crete new8 folder game');
+    await run(runner, 'Crete new8 folder game');
+    final folder = Directory('${root.path}/game');
+    expect(await folder.list().toList(), isEmpty);
+    await run(runner, 'create  new index html file');
+    final index = File('${root.path}/index.html');
+    expect(await index.readAsString(), contains('<!doctype html>'));
+    await index.writeAsString('manual');
+    await run(runner, 'create new index.html file');
+    expect(await index.readAsString(), 'manual');
+    expect(await folder.list().toList(), isEmpty);
+    expect(client.requests, isEmpty);
+    await run(runner, 'create folder chatOnly', mode: AgentMode.chat);
+    expect(await Directory('${root.path}/chatOnly').exists(), isFalse);
+  });
+
+  for (final separator in [' ', '\n']) {
+    test(
+      'explicit nested file batch separator ${separator.codeUnitAt(0)}',
+      () async {
+        final names = [
+          'game/main.go',
+          'game/game.go',
+          'game/game_test.go',
+          'game/README.md',
+        ];
+        const code = 'package main\nfunc main(){println("} {")}\n';
+        final reply = names
+            .map(
+              (path) => jsonEncode({
+                'name': 'write',
+                'arguments': {'path': path, 'content': code},
+              }),
+            )
+            .join(separator);
+        late ScriptClient client;
+        client = ScriptClient(
+          (_) => [
+            LlmTextDelta(client.requests.length == 1 ? reply : 'Done'),
+            LlmFinish('stop'),
+          ],
+        );
+        await run(
+          SessionRunner(
+            root: root.path,
+            config: config,
+            store: store,
+            client: client,
+          ),
+          'Create files ${names.join(", ")}',
+        );
+        for (final name in names) {
+          expect(await File('${root.path}/$name').readAsString(), code);
+        }
+      },
+    );
+  }
+
+  test('stale or incomplete batches do not create any files', () async {
+    const first =
+        '{"name":"write","arguments":{"path":"game/a.go","content":"a"}}';
+    const extra =
+        '{"name":"write","arguments":{"path":"game/old.go","content":"b"}}';
+    for (final reply in [first, '$first $extra', '$first {']) {
+      final client = ScriptClient(
+        (_) => [LlmTextDelta(reply), LlmFinish('stop')],
+      );
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          client: client,
+        ),
+        'Create files game/a.go, game/b.go',
+      );
+      expect(await Directory('${root.path}/game').exists(), isFalse);
+    }
+  });
+
+  test('complete named mkdir stops a provider that never finishes', () async {
+    final client = LateClient();
+    final runner = SessionRunner(
+      root: root.path,
+      store: store,
+      config: config,
+      client: client,
+      tools: defaultTools().where((t) => t.name == 'mkdir').toList(),
+    );
+    addTearDown(() async {
+      await runner.stop(session.id);
+      await client.events.close();
+    });
+    client.events.add(LlmTextDelta('{"name":"mkdir","arguments":'));
+    client.events.add(LlmTextDelta('{"path":"photos"}}\n\b'));
+    await run(runner, 'Create new folder photos');
+    expect(await Directory('${root.path}/photos').exists(), isTrue);
+    expect(client.events.hasListener, isFalse);
+  });
+
+  test('provider assistant suffix only recovers the requested file', () async {
+    const path = 'docs/welcome.txt';
+    final tools = defaultTools().where((t) => t.name == 'write').toList();
+    for (final name in ['other.txt', path]) {
+      final client = ScriptClient((request) {
+        final reply = jsonEncode({
+          'name': 'write',
+          'arguments': {'path': name, 'content': 'Привет'},
+        });
+        return [LlmTextDelta('$reply\nassistant\nCreated.'), LlmFinish('stop')];
+      });
+      await run(
+        SessionRunner(
+          root: root.path,
+          config: config,
+          store: store,
+          tools: tools,
+          client: client,
+        ),
+        'Создай файл $path с текстом «Привет»',
+      );
+      expect(await File('${root.path}/other.txt').exists(), isFalse);
+      expect(await File('${root.path}/$path').exists(), name == path);
+    }
+    expect(await File('${root.path}/$path').readAsString(), 'Привет');
+  });
 
   test('text tool call JSON runs when native tool_calls are missing', () async {
     await File('${root.path}/hello.txt').writeAsString('from disk');
