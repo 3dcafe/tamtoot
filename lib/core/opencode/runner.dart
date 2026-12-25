@@ -95,20 +95,18 @@ String _systemPrompt(List<Tool> tools) {
       : '';
   return '''
 You are Tamtoot, a coding agent in the user's project. Use project-relative paths. Shell starts in the project root.
+Host platform: $hostEnvironment
 Harness reminders in system-reminder tags are instructions, not user text. Follow them and do not repeat them.
 $shell$graph$web
 Find the relevant code before changing it. Read the exact target lines, then make the smallest edit that solves the task.
 Match the surrounding style, names and structure. Preserve previous features, imports and handlers. Insert new code; do not replace an existing handler with a different one. Register each HTTP handler at the top level before app.Run(), never inside another handler. Do not register the same method and path twice; update the existing handler.
 Treat existing files as user work. Investigate before overwriting or deleting them.
 Use a short unique oldString from the current file, without line numbers. Use write only for a new file.
-Use tools instead of describing a plan. Prefer one useful tool call at a time. Use shell for the real check the task asks for, such as the project build or analyzer.
+Search with grep and glob. Read files with read. Do not use shell grep, cat, find or type when those tools are available.
+Use tools instead of describing a plan. Prefer one useful tool call at a time. Use shell for the real check the task asks for, such as the project build or analyzer, and only when that command can exist on this host.
 If a check fails, fix the cause and run the same check again. When finished, reply in the user's language with one or two short sentences: what changed and what was checked. Do not repeat tool output, plans or thinking tags.
 
-IMPORTANT: When calling tools, use the native tool call format provided by the API. Do NOT output tool calls as JSON text.
-If the API does not support native tool calls, output each tool call as a separate JSON object on its own line:
-{"name": "write", "arguments": {"path": "filename", "content": "..."}}
-{"name": "read", "arguments": {"path": "filename"}}
-Each JSON object must be on a separate line. Do not combine multiple tool calls into one JSON object.
+When calling tools, use the native tool call format provided by the API. Do not print tool calls as JSON text, markdown or escaped \\n sequences.
 '''.trim();
 }
 
@@ -185,39 +183,71 @@ List<LlmToolCall> _textToolCalls(
   ];
   final chunks = [...taggedChunks];
   if (chunks.isEmpty) {
-    // Parse line-by-line: each line that starts with { and contains "name"
-    // is tried as a JSON object. This handles content with { } characters.
-    for (final line in text.split(RegExp(r'\r?\n'))) {
-      final trimmed = line.trim();
-      if (!trimmed.startsWith('{') || !trimmed.contains('"name"')) continue;
-      try {
-        final parsed = jsonDecode(trimmed);
-        if (parsed is Map && allowed.contains(parsed['name'])) {
-          chunks.add(trimmed);
-        }
-      } on FormatException {
-        // Try combining with next line for multi-line JSON
-        final idx = text.split(RegExp(r'\r?\n')).indexOf(line);
-        if (idx >= 0 && idx < text.split(RegExp(r'\r?\n')).length - 1) {
-          final nextLine = text.split(RegExp(r'\r?\n'))[idx + 1].trim();
-          try {
-            final combined = jsonDecode(trimmed + ' ' + nextLine);
-            if (combined is Map && allowed.contains(combined['name'])) {
-              chunks.add(trimmed + ' ' + nextLine);
-            }
-          } on FormatException {}
-        }
-      }
-    }
+    chunks.addAll(_jsonToolCallChunks(text, allowed));
   }
+  final seen = <String>{};
   for (final chunk in chunks) {
     final call = _parseTextToolCall(chunk, allowed, nextId());
     if (call == null) continue;
-    // When the model outputs {"name": "write", "arguments": {...}} as text,
-    // we need to allow write recovery even without tagged chunks.
+    // Local models repeat the same call many times inside one response;
+    // execute each distinct call once.
+    if (!seen.add('${call.name}:${jsonEncode(call.arguments)}')) continue;
     calls.add(call);
+    if (calls.length >= 8) break;
   }
   return calls;
+}
+
+/// Extract complete `{...}` objects even when the model concatenates them,
+/// prints literal `\n` between calls, or truncates the last object.
+List<String> _jsonToolCallChunks(String text, Set<String> allowed) {
+  final chunks = <String>[];
+  var i = 0;
+  while (i < text.length) {
+    final start = text.indexOf('{', i);
+    if (start < 0) break;
+    var depth = 0;
+    var inString = false;
+    var escape = false;
+    var end = -1;
+    for (var j = start; j < text.length; j++) {
+      final c = text[j];
+      if (inString) {
+        if (escape) {
+          escape = false;
+          continue;
+        }
+        if (c == '\\') {
+          escape = true;
+          continue;
+        }
+        if (c == '"') inString = false;
+        continue;
+      }
+      if (c == '"') {
+        inString = true;
+        continue;
+      }
+      if (c == '{') depth++;
+      if (c == '}') {
+        depth--;
+        if (depth == 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end < 0) break;
+    final chunk = text.substring(start, end + 1);
+    try {
+      final parsed = jsonDecode(chunk);
+      if (parsed is Map && allowed.contains('${parsed['name'] ?? ''}')) {
+        chunks.add(chunk);
+      }
+    } on FormatException {}
+    i = end + 1;
+  }
+  return chunks;
 }
 
 // Some local models emit a bare JSON object instead of a native tool call.
@@ -502,6 +532,11 @@ class SessionRunner {
       final graphQueries = <(String, String)>{};
       Tool? pausedGraph;
       final reads = <String, int>{};
+      // Exact tool calls already executed in this turn. Repeating the same
+      // call is the visible loop signature (project_diff ↔ shell grep) and
+      // must fail instead of succeeding forever.
+      final turnCallKeys = <String, int>{};
+      final runtimeCalls = <LlmToolCall>{};
       final windows = <String, ReadWindow>{};
       final refreshedAfterMiss = <String>{};
       var lengthStreak = 0;
@@ -571,11 +606,13 @@ class SessionRunner {
         if (step == 1 && !maxStepsEntered &&
             activeTools.any((tool) => tool.name == 'read')) {
           for (final path in files.requestedReads(task)) {
-            calls.add(LlmToolCall(
+            final call = LlmToolCall(
               id: _newId(),
               name: 'read',
               arguments: {'path': path, 'limit': 160},
-            ));
+            );
+            calls.add(call);
+            runtimeCalls.add(call);
           }
         }
         final readingRequestedFiles = calls.isNotEmpty;
@@ -733,7 +770,7 @@ class SessionRunner {
         if (mode == AgentMode.agent &&
             !maxStepsEntered &&
             calls.isEmpty &&
-            finish == 'stop' &&
+            (finish == 'stop' || finish == 'length') &&
             textPart != null) {
           final recovered = _textToolCalls(
             textPart!.text,
@@ -986,6 +1023,24 @@ class SessionRunner {
             if (maxStepsEntered) {
               throw const ToolFailure('Action budget reached.');
             }
+            // Repeating a non-read call with identical arguments is the
+            // visible loop signature (project_diff ↔ shell grep). Two runs
+            // are tolerated (the diff tool is legitimately polled after a
+            // reply); a third must fail instead of looping forever. Reads
+            // are exempt: the version-keyed `reads` map already blocks
+            // re-reading an unchanged range while allowing a re-read after
+            // an edit.
+            if (!runtimeCalls.contains(call) && call.name != 'read') {
+              final key = '${call.name}:${jsonEncode(call.arguments)}';
+              final repeats = turnCallKeys.update(key, (n) => n + 1, ifAbsent: () => 1);
+              if (repeats > 2) {
+                throw ToolFailure(
+                  'The same ${call.name} call already ran twice in this '
+                  'turn. Use the earlier result, change the arguments, or '
+                  'finish the task.',
+                );
+              }
+            }
             (String, String)? graphQuery;
             var inspectSource = false;
             if (call.name == 'code_graph' &&
@@ -1160,11 +1215,13 @@ class SessionRunner {
                 ) &&
                 refreshedAfterMiss.add(files._resolve(path)!)) {
               reads.removeWhere((key, _) => key.startsWith('${files._resolve(path)}|'));
-              calls.add(LlmToolCall(
+              final recovery = LlmToolCall(
                 id: _newId(),
                 name: 'read',
                 arguments: {'path': path, 'limit': 200},
-              ));
+              );
+              calls.add(recovery);
+              runtimeCalls.add(recovery);
             } else if (e.needsFreshRead &&
                 const {'edit', 'edit_lines'}.contains(call.name) &&
                 path is String &&

@@ -1196,16 +1196,64 @@ Tool _edit() => Tool(
 const _shellDefaultTimeoutMs = 2 * 60 * 1000;
 const _shellOutputCap = 30000;
 
+/// When set, prompts and shell descriptions pretend to run on this OS.
+/// Desktop diagnostics use `android` to match a phone session.
+String? simulatedHostPlatform;
+
+String get _hostOs => simulatedHostPlatform ?? Platform.operatingSystem;
+
+bool get _hostAndroid => _hostOs == 'android';
+
+bool get _hostIOS => _hostOs == 'ios';
+
+bool get _hostWindows =>
+    simulatedHostPlatform == null && Platform.isWindows;
+
+bool get _hostMacOS => simulatedHostPlatform == null && Platform.isMacOS;
+
+String get hostEnvironment {
+  if (_hostAndroid) {
+    return 'Android. Desktop SDKs are unavailable: do not install or run '
+        'dotnet, flutter, python, node, npm, or other compilers. Create and '
+        'edit files with read, write, edit and append. Search with grep and '
+        'glob. Use shell only for commands that already exist on this device.';
+  }
+  if (_hostIOS) {
+    return 'iOS. Desktop SDKs are unavailable: do not install or run '
+        'dotnet, flutter, python, node, npm, or other compilers. Create and '
+        'edit files with read, write, edit and append. Search with grep and glob.';
+  }
+  return _hostOs;
+}
+
 String get shellEnvironment {
-  if (Platform.isWindows) {
+  if (_hostWindows) {
     return 'Windows (cmd.exe /c). Use cmd.exe syntax and quote paths with '
         'double quotes.';
   }
-  if (Platform.isMacOS) {
+  if (_hostMacOS) {
     return 'macOS (/bin/sh -c). Use POSIX shell syntax and macOS-compatible '
         'flags for system utilities.';
   }
-  return '${Platform.operatingSystem} (/bin/sh -c). Use POSIX shell syntax.';
+  if (_hostAndroid) {
+    return 'Android (/system/bin/sh -c). Use POSIX shell syntax. Desktop '
+        'tools such as dotnet and flutter are usually missing.';
+  }
+  if (_hostIOS) {
+    return 'iOS. Prefer read, write, edit, grep and glob over shell commands.';
+  }
+  return '$_hostOs (/bin/sh -c). Use POSIX shell syntax.';
+}
+
+String get shellExecutable {
+  if (_hostWindows) return 'cmd.exe';
+  if (_hostAndroid && simulatedHostPlatform == null) {
+    if (File('/system/bin/sh').existsSync()) return '/system/bin/sh';
+    if (File('/bin/sh').existsSync()) return '/bin/sh';
+    return '/system/bin/sh';
+  }
+  if (Platform.isWindows) return 'cmd.exe';
+  return '/bin/sh';
 }
 
 Tool _shell() => Tool(
@@ -1260,8 +1308,8 @@ Tool _shell() => Tool(
 
     context.checkActive();
     final process = await Process.start(
-      Platform.isWindows ? 'cmd.exe' : '/bin/sh',
-      Platform.isWindows ? ['/c', command] : ['-c', command],
+      shellExecutable,
+      shellExecutable == 'cmd.exe' ? ['/c', command] : ['-c', command],
       workingDirectory: workdir,
     );
     context.onProcess?.call(process);

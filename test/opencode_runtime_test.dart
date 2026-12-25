@@ -766,6 +766,22 @@ void main() {
     });
   }
 
+  test('android host simulation is advertised in the system prompt', () async {
+    simulatedHostPlatform = 'android';
+    addTearDown(() => simulatedHostPlatform = null);
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      expect(request.messages.first.text, contains('Host platform: Android'));
+      expect(request.messages.first.text, contains('dotnet'));
+      expect(request.messages.first.text, contains('Android (/system/bin/sh -c)'));
+      return [LlmTextDelta('Готово.'), LlmFinish('stop')];
+    });
+    await run(
+      SessionRunner(root: root.path, store: store, config: config, client: client),
+      'Привет',
+    );
+  });
+
   test('text tool call JSON runs when native tool_calls are missing', () async {
     await File('${root.path}/hello.txt').writeAsString('from disk');
     late ScriptClient client;
@@ -791,6 +807,42 @@ void main() {
       ),
       isTrue,
     );
+  });
+
+  test('literal \\\\n text tool calls still run and keep JSON string escapes', () async {
+    await File('${root.path}/index.html').writeAsString('<p>old</p>');
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      if (client.requests.length == 1) {
+        expect(request.messages.first.text, contains('Host platform:'));
+        expect(
+          request.messages.first.text,
+          contains(Platform.operatingSystem),
+        );
+        return [
+          LlmTextDelta(
+            r'{"name":"project_diff","arguments":{}}\n'
+            r'{"name":"read","arguments":{"path":"index.html"}}\n'
+            r'{"name":"write","arguments":{"path":"hello.txt","content":"line1\nline2"}}\n'
+            r'{"name":"shell","arguments":{"command":',
+          ),
+          LlmFinish('length'),
+        ];
+      }
+      return [LlmTextDelta('Готово.'), LlmFinish('stop')];
+    });
+    await run(
+      SessionRunner(root: root.path, store: store, config: config, client: client),
+      'Создай простой HTML файл index.html',
+    );
+    expect(
+      client.requests[1].messages.any(
+        (message) =>
+            message.role == 'tool' && message.text.contains('<p>old</p>'),
+      ),
+      isTrue,
+    );
+    expect(await File('${root.path}/hello.txt').readAsString(), 'line1\nline2');
   });
 
   test('prose recovery leaves an existing file intact', () async {
