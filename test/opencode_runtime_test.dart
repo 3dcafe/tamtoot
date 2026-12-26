@@ -94,6 +94,11 @@ void main() {
         'ollama/local',
       );
       expect((await OpencodeConfig.loadGlobal()).selectedModel, 'ollama/test');
+      await OpencodeConfig(
+        selectedModel: 'ollama/test',
+        nativeTools: true,
+      ).saveGlobal();
+      expect((await OpencodeConfig.loadGlobal()).nativeTools, isTrue);
     },
   );
 
@@ -1248,6 +1253,83 @@ void main() {
       expect(await File('${root.path}/$path').exists(), name == path);
     }
     expect(await File('${root.path}/$path').readAsString(), 'Привет');
+  });
+
+  test('codex-style native tools ignore tool JSON printed as text', () async {
+    await File('${root.path}/hello.txt').writeAsString('from disk');
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      if (client.requests.length == 1) {
+        return [
+          LlmTextDelta('{"name":"read","arguments":{"path":"hello.txt"}}'),
+          LlmFinish('stop'),
+        ];
+      }
+      return [LlmTextDelta('Нет native call.'), LlmFinish('stop')];
+    });
+    await run(
+      SessionRunner(
+        root: root.path,
+        store: store,
+        config: OpencodeConfig(
+          selectedModel: 'ollama/test',
+          nativeTools: true,
+          providers: config.providers,
+        ),
+        client: client,
+      ),
+      'Прочитай hello.txt',
+    );
+    expect(
+      session.messages
+          .expand((message) => message.parts.whereType<ToolPart>())
+          .where((part) => part.tool == 'read' && part.state.status == 'completed'),
+      isEmpty,
+    );
+  });
+
+  test('long tool results are compacted before the next model request', () async {
+    final body = 'alpha\n' * 4000;
+    await File('${root.path}/big.txt').writeAsString(body);
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final step = client.requests.length;
+      if (step <= 7) {
+        return [
+          LlmToolCallEvent(
+            LlmToolCall(
+              id: 'read-$step',
+              name: 'read',
+              arguments: {'path': 'big.txt', 'offset': step},
+            ),
+          ),
+          LlmFinish('tool-calls'),
+        ];
+      }
+      final tools = request.messages.where((message) => message.role == 'tool');
+      expect(tools.any((message) => message.text.contains('[compacted ')), isTrue);
+      return [LlmTextDelta('Готово.'), LlmFinish('stop')];
+    });
+    await run(
+      SessionRunner(
+        root: root.path,
+        store: store,
+        config: OpencodeConfig(
+          selectedModel: 'ollama/test',
+          nativeTools: true,
+          providers: {
+            'ollama': ProviderConfig(
+              id: 'ollama',
+              type: 'ollama',
+              baseURL: 'http://localhost',
+              contextTokens: 8192,
+            ),
+          },
+        ),
+        client: client,
+      ),
+      'Прочитай big.txt несколько раз',
+    );
   });
 
   test('text tool call JSON runs when native tool_calls are missing', () async {

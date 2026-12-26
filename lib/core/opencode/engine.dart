@@ -193,14 +193,18 @@ class OpencodeEngine {
     final ollamaModels = await OpencodeConfig.discoverOllamaModels(
       config.providers['ollama'],
     );
+    final selected = config.selectedModel;
     final providers = <Map<String, dynamic>>[
       for (final provider in config.providers.values)
         {
           'id': provider.id,
           'name': provider.displayName,
           'models': {
-            for (final model
-                in provider.type == 'ollama' ? ollamaModels : provider.models)
+            for (final model in {
+              ...provider.type == 'ollama' ? ollamaModels : provider.models,
+              if (selected != null && selected.startsWith('${provider.id}/'))
+                selected.substring(provider.id.length + 1),
+            })
               model: {'name': model},
           },
         },

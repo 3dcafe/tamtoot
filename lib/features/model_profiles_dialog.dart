@@ -27,6 +27,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   List<String> _models = const [];
   String? _selectedModel;
   var _think = false;
+  var _nativeTools = false;
   var _contextTokens = ProviderConfig.defaultContextTokens;
   var _outputTokens = ProviderConfig.defaultOutputTokens;
   String? _error;
@@ -83,6 +84,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       _timeout.text =
           '${ollama?.timeoutSeconds ?? ProviderConfig.defaultTimeoutSeconds}';
       _temperature.text = ollama?.temperature?.toString() ?? '';
+      _nativeTools = config.nativeTools;
       final selected = config.selectedModel;
       if (selected != null && selected.startsWith('ollama/')) {
         _selectedModel = selected.substring('ollama/'.length);
@@ -116,7 +118,11 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
     if (!mounted) return;
     setState(() {
       _refreshing = false;
-      _models = discovered;
+      _models = [
+        if (_selectedModel != null && !discovered.contains(_selectedModel))
+          _selectedModel!,
+        ...discovered,
+      ];
       if (_selectedModel == null && discovered.isNotEmpty) {
         _selectedModel = discovered.first;
       }
@@ -191,8 +197,10 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       final config = await OpencodeConfig.loadGlobal();
       config.providers[provider.id] = provider;
       config.selectedModel = '${provider.id}/$model';
+      config.nativeTools = _nativeTools;
       try {
         await engine.saveConfig(config, global: true);
+        widget.session.notifyAgentCatalogChanged();
         if (mounted) setState(() => _notice = 'Saved globally for LiteLLM.');
       } catch (_) {
         if (mounted) setState(() => _notice = 'Could not save settings.');
@@ -229,8 +237,10 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
     );
     final model = _selectedModel;
     config.selectedModel = model == null ? null : 'ollama/$model';
+    config.nativeTools = _nativeTools;
     try {
       await engine.saveConfig(config, global: true);
+      widget.session.notifyAgentCatalogChanged();
     } catch (error) {
       if (mounted) setState(() => _notice = 'Could not save settings. $error');
       return;
@@ -349,6 +359,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
+            key: ValueKey('ollama-model-${_models.join('|')}-$_selectedModel'),
             isExpanded: true,
             initialValue: _models.contains(_selectedModel)
                 ? _selectedModel
@@ -418,6 +429,16 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
           ),
           const SizedBox(height: 8),
         ],
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Codex-style native tools'),
+          subtitle: const Text(
+            'Native tool calls and compacted history. Leave off if the model prints tool JSON as text.',
+          ),
+          value: _nativeTools,
+          onChanged: (value) => setState(() => _nativeTools = value),
+        ),
         Row(
           children: [
             FilledButton.icon(

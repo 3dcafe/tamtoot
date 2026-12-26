@@ -23,12 +23,18 @@ import 'llm.dart';
 /// to enable reasoning manually.
 
 class OpencodeConfig {
-  OpencodeConfig({this.selectedModel, Map<String, ProviderConfig>? providers})
-    : providers = providers ?? _defaultProviders();
+  OpencodeConfig({
+    this.selectedModel,
+    Map<String, ProviderConfig>? providers,
+    this.nativeTools = false,
+  }) : providers = providers ?? _defaultProviders();
 
   /// `providerID/modelID`, e.g. `ollama/qwen3:14b`.
   String? selectedModel;
   final Map<String, ProviderConfig> providers;
+
+  /// Codex-style loop: native tool calls only, compacted tool history.
+  bool nativeTools;
 
   static Map<String, ProviderConfig> _defaultProviders() => {
     'ollama': ProviderConfig(
@@ -74,6 +80,7 @@ class OpencodeConfig {
     return OpencodeConfig(
       selectedModel: data['model'] as String?,
       providers: providers,
+      nativeTools: data['nativeTools'] == true,
     );
   }
 
@@ -86,6 +93,17 @@ class OpencodeConfig {
     } catch (_) {
       return null;
     }
+  }
+
+  static Future<bool?> _nativeToolsFlag(File file) async {
+    if (!file.existsSync()) return null;
+    try {
+      final data = jsonDecode(await file.readAsString());
+      if (data is Map && data.containsKey('nativeTools')) {
+        return data['nativeTools'] == true;
+      }
+    } catch (_) {}
+    return null;
   }
 
   static Future<OpencodeConfig> loadGlobal() async =>
@@ -132,8 +150,10 @@ class OpencodeConfig {
   /// project providers replace global ones per key, a project `model` wins.
   /// Ported from opencode's global + project config layering.
   static Future<OpencodeConfig> load(String root) async {
-    final global = await _loadFile(await _globalFile());
-    final project = await _loadFile(_file(root));
+    final globalFile = await _globalFile();
+    final projectFile = _file(root);
+    final global = await _loadFile(globalFile);
+    final project = await _loadFile(projectFile);
     final providers = <String, ProviderConfig>{
       ...?global?.providers,
       ...?project?.providers,
@@ -144,6 +164,10 @@ class OpencodeConfig {
     return OpencodeConfig(
       selectedModel: project?.selectedModel ?? global?.selectedModel,
       providers: providers,
+      nativeTools:
+          await _nativeToolsFlag(projectFile) ??
+          await _nativeToolsFlag(globalFile) ??
+          false,
     );
   }
 
@@ -156,6 +180,7 @@ class OpencodeConfig {
     await file.writeAsString(
       const JsonEncoder.withIndent('  ').convert({
         if (selectedModel != null) 'model': selectedModel,
+        'nativeTools': nativeTools,
         'providers': {
           for (final entry in providers.entries)
             entry.key: {

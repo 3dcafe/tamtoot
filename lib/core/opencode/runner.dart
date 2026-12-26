@@ -743,15 +743,19 @@ class SessionRunner {
           );
           return;
         }
-        final transcript = _transcript(
-          session.messages,
-          activeTools,
-          fileReminder: target == null
-              ? (canEdit ? files.reminder : '') + review.reminder
-              : '\nUse exactly one ${target.name} tool call. Exact project-relative path: ${jsonEncode(target.path)}. '
-                    'No other files. Do not output an assistant message after the call.',
-          currentTurnIndex: turnStart - 1,
-          omitEarlierTurns: omitEarlierTurns || target != null,
+        final transcript = _compactTranscript(
+          _transcript(
+            session.messages,
+            activeTools,
+            fileReminder: target == null
+                ? (canEdit ? files.reminder : '') + review.reminder
+                : '\nUse exactly one ${target.name} tool call. Exact project-relative path: ${jsonEncode(target.path)}. '
+                      'No other files. Do not output an assistant message after the call.',
+            currentTurnIndex: turnStart - 1,
+            omitEarlierTurns: omitEarlierTurns || target != null,
+          ),
+          resolved.provider.contextTokens,
+          aggressive: config.nativeTools,
         );
         if (stepLimitReached) {
           // Ported from runner/llm.ts: the boundary prompt rides as an
@@ -977,6 +981,7 @@ class SessionRunner {
         final createOnly = <LlmToolCall>{?direct};
         LlmToolCall? exact = direct;
         if (target != null &&
+            !config.nativeTools &&
             !maxStepsEntered &&
             direct == null &&
             !changed &&
@@ -994,6 +999,7 @@ class SessionRunner {
         LlmToolCall? recoveredWrite;
         var literal = false;
         if (mode == AgentMode.agent &&
+            !config.nativeTools &&
             !maxStepsEntered &&
             calls.isEmpty &&
             (finish == 'stop' || finish == 'length') &&
@@ -1008,6 +1014,7 @@ class SessionRunner {
           }
         }
         if (mode == AgentMode.agent &&
+            !config.nativeTools &&
             !maxStepsEntered &&
             !changed &&
             calls.isEmpty &&
@@ -1806,6 +1813,46 @@ class SessionRunner {
       }
     }
     return messages;
+  }
+
+  /// Keep the latest tool results intact and shrink older ones so a long
+  /// agent turn stays inside the model context, the way Codex/z.ai compact
+  /// history instead of replaying every file snapshot.
+  List<LlmMessage> _compactTranscript(
+    List<LlmMessage> messages,
+    int contextTokens, {
+    required bool aggressive,
+  }) {
+    final budget = math.max(6000, contextTokens * (aggressive ? 2 : 3));
+    var total = 0;
+    for (final message in messages) {
+      total += message.text.length;
+    }
+    if (total <= budget) return messages;
+    final toolIndexes = [
+      for (var i = 0; i < messages.length; i++)
+        if (messages[i].role == 'tool') i,
+    ];
+    final keepFull = aggressive ? 3 : 6;
+    final protected = toolIndexes.length <= keepFull
+        ? toolIndexes.toSet()
+        : toolIndexes.sublist(toolIndexes.length - keepFull).toSet();
+    final compacted = [...messages];
+    for (var i = 0; i < compacted.length && total > budget; i++) {
+      if (compacted[i].role != 'tool' || protected.contains(i)) continue;
+      final text = compacted[i].text;
+      if (text.length <= 480) continue;
+      final shortened =
+          '${text.substring(0, 360)}\n[compacted ${text.length} chars; re-read the file if exact text is needed]';
+      total -= text.length - shortened.length;
+      compacted[i] = LlmMessage(
+        role: 'tool',
+        toolCallId: compacted[i].toolCallId,
+        toolName: compacted[i].toolName,
+        text: shortened,
+      );
+    }
+    return compacted;
   }
 
   void _appendSyntheticUser(AgentSession session, String text) {

@@ -88,6 +88,7 @@ class _AgentPanelState extends State<AgentPanel> {
   var _starting = false;
   String? _error;
   String? _modelLabel;
+  var _catalogRevision = 0;
   bool _writeUnavailable = false;
   bool _checkingFiles = false;
   final _seenSessions = <String>{};
@@ -126,6 +127,10 @@ class _AgentPanelState extends State<AgentPanel> {
       _start();
     } else if (!widget.visible && oldWidget.visible) {
       _poller?.cancel();
+    } else if (widget.visible &&
+        _api != null &&
+        widget.session.agentCatalogRevision != _catalogRevision) {
+      unawaited(_refreshModelLabel());
     }
   }
 
@@ -189,12 +194,7 @@ class _AgentPanelState extends State<AgentPanel> {
       if (!mounted || api != _api) return;
       // Resolved once per engine start; discovery hits the provider's HTTP
       // API, so it is not part of the 1.5 s poll.
-      final providers = await _api!.providers();
-      final defaults = providers['default'];
-      if (mounted && defaults is Map && defaults.isNotEmpty) {
-        final provider = '${defaults.keys.first}';
-        setState(() => _modelLabel = '$provider/${defaults.values.first}');
-      }
+      await _refreshModelLabel();
       _poller?.cancel();
       _poller = Timer.periodic(
         const Duration(milliseconds: 1500),
@@ -207,6 +207,20 @@ class _AgentPanelState extends State<AgentPanel> {
     } finally {
       if (mounted) setState(() => _starting = false);
     }
+  }
+
+  Future<void> _refreshModelLabel() async {
+    final api = _api;
+    if (api == null) return;
+    _catalogRevision = widget.session.agentCatalogRevision;
+    final providers = await api.providers();
+    if (!mounted || api != _api) return;
+    final defaults = providers['default'];
+    setState(() {
+      _modelLabel = defaults is Map && defaults.isNotEmpty
+          ? '${defaults.keys.first}/${defaults.values.first}'
+          : null;
+    });
   }
 
   Future<void> _loadSessions() async {

@@ -10,6 +10,7 @@ Save project configuration in `.tamtoot/opencode.json` (or use model settings):
 ```json
 {
   "model": "ollama/qwen3:14b",
+  "nativeTools": false,
   "providers": {
     "ollama": {
       "type": "ollama",
@@ -24,6 +25,10 @@ Use the server base URL, without `/api/tags`. No token is needed for an
 unauthenticated local server. Ollama requests retain UTF-8 encoding and native
 `/api/chat` streaming. The runtime requests a 32,768-token context and limits
 individual responses to 4,096 tokens.
+
+`nativeTools: true` is the Codex-style checkbox in model settings: only native
+tool calls are executed, and older tool results are compacted before the next
+request. Leave it off when a local model prints tool JSON as text.
 
 ## Agent and Chat
 
