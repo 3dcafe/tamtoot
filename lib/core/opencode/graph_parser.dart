@@ -96,7 +96,9 @@ class _Unit {
     final bodies = <int,String>{};
     for (var i = 0; i < words.length; i++) {
       if (!const {'class','interface','mixin','struct','enum','record'}.contains(at(i)) ||
-          !identifier(i+1) || at(i-1) == '.') continue;
+          !identifier(i+1) || at(i-1) == '.') {
+        continue;
+      }
       final name = at(i+1);
       var kind = '';
       var generic = 0;

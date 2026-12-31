@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import '../lib/core/opencode/tools.dart';
+import 'package:tamtoot/core/opencode/tools.dart';
 
 void main() {
   const root = 'https://github.com/example/demo';

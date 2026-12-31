@@ -4,9 +4,19 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../app/ide_session.dart';
 import '../core/opencode/engine.dart';
+import 'ssh_connection_dialog.dart';
+import '../core/ssh/ssh_profiles.dart';
+import 'agent_change_review.dart';
+import 'agent_entry.dart';
+import 'agent_files.dart';
+import 'agent_templates.dart';
+import 'agent_timeline.dart';
+
+part 'agent_messages.dart';
 
 /// Full-screen dialog hosting the opencode-backed agent panel.
 class AgentDialog extends StatelessWidget {
@@ -34,7 +44,7 @@ class AgentDialog extends StatelessWidget {
 /// All agent logic — model routing, the session step loop, tools — lives in
 /// `lib/core/opencode`, ported from the opencode sources; no external CLI or
 /// server is required.
-class AgentPanel extends StatefulWidget {
+class AgentPanel extends ConsumerStatefulWidget {
   const AgentPanel({
     super.key,
     required this.session,
@@ -47,55 +57,193 @@ class AgentPanel extends StatefulWidget {
   final VoidCallback? onClose;
 
   @override
-  State<AgentPanel> createState() => _AgentPanelState();
+  ConsumerState<AgentPanel> createState() => _AgentPanelState();
 }
 
-class _ChatEntry {
-  _ChatEntry({
-    required this.role,
-    required this.blocks,
-    this.createdMs,
-    this.durationMs,
-    this.replyIntervalMs,
-    this.diagnostic = false,
-  });
-  final String role;
-  final List<_Block> blocks;
-  final int? createdMs;
-  final int? durationMs;
-  final int? replyIntervalMs;
-  final bool diagnostic;
-}
-
-/// One renderable block inside a chat entry: agent prose (`text`, rendered
-/// as Markdown), a collapsible `reasoning` block, or a structured `tool`
-/// block with status, an input summary and expandable output.
-typedef _Block = ({
-  String kind,
-  String text,
-  String? status,
-  String? detail,
-  String? output,
-});
-
-class _AgentPanelState extends State<AgentPanel> {
+class _AgentPanelState extends ConsumerState<AgentPanel> {
   final _input = TextEditingController();
+  final _drafts = <String, TextEditingValue>{};
+  final _readingHistory = <String>{};
+  bool _switching = false;
+  bool _stopping = false;
+  bool get _busy {
+    final id = _sessionId;
+    return id != null && (_api?.isSessionBusy(id) ?? false);
+  }
+
+  Future<void> _reviewFiles(AgentThread thread) async {
+    final timeline = ref.read(agentTimelineProvider(thread)).value;
+    if (timeline == null) return;
+    final opened = await reviewAgentFiles(
+      context,
+      widget.session,
+      timeline.files,
+    );
+    if (mounted && opened) widget.onClose?.call();
+  }
+
+  Future<void> _expandDraft({String? previous}) async {
+    final id = _sessionId;
+    final api = _api;
+    if (id == null || api == null || _switching) return;
+    if (previous != null && previous != _input.text) {
+      final combined = [
+        _input.text,
+        previous,
+      ].where((text) => text.isNotEmpty).join('\n\n');
+      _input.value = TextEditingValue(
+        text: combined,
+        selection: TextSelection.collapsed(offset: combined.length),
+      );
+    }
+    FocusScope.of(context).unfocus();
+    await showDialog<void>(
+      context: context,
+      useSafeArea: false,
+      builder: (dialog) => Dialog.fullscreen(
+        child: Scaffold(
+          appBar: AppBar(
+            title: const Text('Message draft'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('Done'),
+              ),
+            ],
+          ),
+          body: SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: TextFormField(
+                initialValue: _input.text,
+                autofocus: true,
+                expands: true,
+                minLines: null,
+                maxLines: null,
+                textAlignVertical: TextAlignVertical.top,
+                keyboardType: TextInputType.multiline,
+                textInputAction: TextInputAction.newline,
+                decoration: const InputDecoration(
+                  border: InputBorder.none,
+                  hintText:
+                      'Describe the task, constraints and expected result…',
+                ),
+                onChanged: (text) {
+                  if (!mounted || id != _sessionId || api != _api) return;
+                  _input.value = TextEditingValue(
+                    text: text,
+                    selection: TextSelection.collapsed(offset: text.length),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _selectSession(String? next, {bool discard = false}) {
+    final current = _sessionId;
+    if (current == next && !discard) return;
+    if (current != null) {
+      if (discard) _readingHistory.remove(current);
+      if (discard || _input.text.isEmpty) {
+        _drafts.remove(current);
+      } else {
+        _drafts[current] = _input.value.copyWith(composing: TextRange.empty);
+      }
+    }
+    _sessionId = next;
+    _input.value = _drafts.remove(next) ?? TextEditingValue.empty;
+    _stickToBottom = !_readingHistory.contains(next);
+    _scrollToEnd();
+  }
+
+  // Insert an editable snapshot. Never send editor contents automatically.
+  void _insertContext(String action) {
+    final template = agentDraftTemplates[action];
+    if (template != null) {
+      final draft = [
+        template,
+        _input.text,
+      ].where((s) => s.isNotEmpty).join('\n\n');
+      _input.value = TextEditingValue(
+        text: draft,
+        selection: TextSelection.collapsed(offset: draft.length),
+      );
+      return;
+    }
+    final doc = widget.session.documents.active;
+    final root = widget.session.workspaceRoot;
+    if (doc == null || root == null) return;
+    final uri = doc.uri;
+    final prefix = root.path.endsWith('/') ? root.path : '${root.path}/';
+    final path =
+        uri != null &&
+            uri.scheme == root.scheme &&
+            uri.authority == root.authority &&
+            uri.path.startsWith(prefix)
+        ? Uri.decodeFull(uri.path.substring(prefix.length))
+        : 'Editor buffer';
+    final editor = doc.editor;
+    final range = editor.selection;
+    final first = editor.buffer.positionAt(range.start).line + 1;
+    if (action == 'file' && (path == 'Editor buffer' || doc.dirty)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Save this file in the project or attach selected code instead.',
+          ),
+        ),
+      );
+      return;
+    }
+    var contextText = '$path (line $first)';
+    if (action == 'selection') {
+      if (range.isCollapsed || range.end - range.start > 8000) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Select up to 8,000 characters in the editor first.'),
+          ),
+        );
+        return;
+      }
+      final code = editor.buffer.getText(range.start, range.end);
+      final last = editor.buffer.positionAt(range.end - 1).line + 1;
+      var length = 3;
+      for (final run in RegExp(r'`+').allMatches(code)) {
+        if (run.end - run.start >= length) length = run.end - run.start + 1;
+      }
+      final fence = '`' * length;
+      contextText =
+          '$path (lines $first–$last)\n${fence}tamtoot-selection\n$code\n$fence';
+    }
+    final text = [
+      _input.text.trimRight(),
+      contextText,
+    ].where((part) => part.isNotEmpty).join('\n\n');
+    _input.value = TextEditingValue(
+      text: '$text\n',
+      selection: TextSelection.collapsed(offset: text.length + 1),
+    );
+  }
+
   final _scroll = ScrollController();
   OpencodeEngine? _api;
-  Timer? _poller;
 
   AgentMode _mode = AgentMode.agent;
   var _starting = false;
   String? _error;
-  String? _modelLabel;
-  var _catalogRevision = 0;
+  ({OpencodeEngine api, int revision}) _modelKey(OpencodeEngine api) =>
+      (api: api, revision: widget.session.agentCatalogRevision);
   bool _writeUnavailable = false;
   bool _checkingFiles = false;
+  OpencodeEngine? _checkedEngine;
   final _seenSessions = <String>{};
   List<Map<String, dynamic>> _sessions = const [];
   String? _sessionId;
-  List<_ChatEntry> _entries = const [];
-  var _busy = false;
   var _stickToBottom = true;
 
   @override
@@ -106,37 +254,45 @@ class _AgentPanelState extends State<AgentPanel> {
   }
 
   /// Auto-scroll only while the user is already at the bottom; scrolling up
-  /// to read must not be yanked back down by the 1.5 s poll.
+  /// to read must not be interrupted by a streaming reply.
   void _trackStickToBottom() {
-    if (!_scroll.hasClients) return;
-    _stickToBottom = _scroll.position.extentAfter < 80;
+    if (_scroll.positions.length != 1) return;
+    final atBottom = _scroll.position.extentAfter < 80;
+    if (atBottom != _stickToBottom && mounted) {
+      final id = _sessionId;
+      if (id != null) {
+        if (atBottom) {
+          _readingHistory.remove(id);
+        } else {
+          _readingHistory.add(id);
+        }
+      }
+      setState(() => _stickToBottom = atBottom);
+    }
   }
 
   @override
   void didUpdateWidget(covariant AgentPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_api != null && _api!.projectRoot != _projectPath) {
-      _poller?.cancel();
       _api = null;
+      _drafts.clear();
+      _readingHistory.clear();
+      _stickToBottom = true;
+      _input.clear();
+      _sessions = const [];
+      _seenSessions.clear();
       _sessionId = null;
-      _entries = const [];
-      _modelLabel = null;
-      _busy = false;
     }
-    if (widget.visible && (!oldWidget.visible || _api == null)) {
+    if (widget.visible && !oldWidget.visible) _scrollToEnd();
+    if (widget.visible &&
+        (!oldWidget.visible || (_api == null && _projectPath != null))) {
       _start();
-    } else if (!widget.visible && oldWidget.visible) {
-      _poller?.cancel();
-    } else if (widget.visible &&
-        _api != null &&
-        widget.session.agentCatalogRevision != _catalogRevision) {
-      unawaited(_refreshModelLabel());
     }
   }
 
   @override
   void dispose() {
-    _poller?.cancel();
     _input.dispose();
     _scroll.dispose();
     super.dispose();
@@ -159,6 +315,7 @@ class _AgentPanelState extends State<AgentPanel> {
     try {
       final issue = await api.checkProjectWrites();
       if (!mounted || api != _api) return;
+      _checkedEngine = issue == null ? api : null;
       setState(() => _writeUnavailable = issue != null);
       widget.session.log(
         issue == null
@@ -185,365 +342,285 @@ class _AgentPanelState extends State<AgentPanel> {
     try {
       final api = OpencodeEngine.forProject(path);
       _api = api;
-      await _checkFiles();
+      if (!identical(_checkedEngine, api)) {
+        await _checkFiles();
+      }
       if (!mounted || api != _api) return;
       await _loadSessions();
       if (!mounted || api != _api) return;
-      _sessionId ??= await api.createSession(title: 'Tamtoot session');
-      await _refresh();
-      if (!mounted || api != _api) return;
-      // Resolved once per engine start; discovery hits the provider's HTTP
-      // API, so it is not part of the 1.5 s poll.
-      await _refreshModelLabel();
-      _poller?.cancel();
-      _poller = Timer.periodic(
-        const Duration(milliseconds: 1500),
-        (_) => _refresh(),
-      );
+      if (_sessionId == null) {
+        final id = await api.createSession(title: 'Tamtoot session');
+        if (!mounted || api != _api) return;
+        _selectSession(id);
+      }
     } on OpencodeException catch (e) {
-      setState(() => _error = e.message);
+      if (mounted) setState(() => _error = e.message);
     } catch (e) {
-      setState(() => _error = '$e');
+      if (mounted) setState(() => _error = '$e');
     } finally {
       if (mounted) setState(() => _starting = false);
     }
   }
 
-  Future<void> _refreshModelLabel() async {
-    final api = _api;
-    if (api == null) return;
-    _catalogRevision = widget.session.agentCatalogRevision;
-    final providers = await api.providers();
-    if (!mounted || api != _api) return;
-    final defaults = providers['default'];
-    setState(() {
-      _modelLabel = defaults is Map && defaults.isNotEmpty
-          ? '${defaults.keys.first}/${defaults.values.first}'
-          : null;
-    });
+  String _sessionLabel(Map<String, dynamic> session) {
+    final title = session['title'] ?? session['id'];
+    final count = _api?.pendingCount(session['id'] as String) ?? 0;
+    return count == 0 ? '$title' : '$count pending · $title';
   }
 
   Future<void> _loadSessions() async {
     final api = _api;
     if (api == null) return;
     final sessions = await api.sessions();
-    if (!mounted) return;
+    if (!mounted || api != _api) return;
     setState(() {
       _sessions = sessions;
       if (_sessionId == null && sessions.isNotEmpty) {
-        _sessionId = sessions.first['id'] as String?;
+        final initial = sessions.firstWhere(
+          (item) => api.pendingCount(item['id'] as String) > 0,
+          orElse: () => sessions.first,
+        );
+        _selectSession(initial['id'] as String?);
       }
     });
   }
 
-  Future<void> _refresh() async {
-    final api = _api;
-    final id = _sessionId;
-    if (api == null || id == null || !mounted) return;
-    try {
-      final raw = await api.messages(id);
-      final status = await api.sessionStatus();
-      if (!mounted || id != _sessionId || api != _api) return;
-      // Assistant messages are created when a step starts, before the first
-      // token lands; skip them while they are still empty.
-      final state = status[id];
-      final running = state is Map && '${state['type'] ?? state}' != 'idle';
-      final historical = _seenSessions.add(id) && !_busy && !running;
-      final entries = <_ChatEntry>[];
-      var refreshFiles = false;
-      int? previousReplyMs;
-      for (final message in raw) {
-        final info = message['info'];
-        if (info is Map && info['synthetic'] == true) continue;
-        final entry = _toEntry(message, previousReplyMs);
-        if (entry.blocks.isEmpty && entry.role != 'user') continue;
-        entries.add(entry);
-        if (info is Map && info['id'] is String) {
-          if (_logAgentEvents(id, info['id'] as String, entry, historical)) {
-            refreshFiles = true;
-          }
-        }
-        if (entry.role == 'assistant' && !entry.diagnostic) {
-          previousReplyMs = entry.createdMs;
-        }
+  Future<void> _onTimeline(
+    AgentThread thread,
+    AgentTimeline? previous,
+    AgentTimeline next,
+  ) async {
+    final (:api, :id) = thread;
+    if (!mounted || api != _api || id != _sessionId) return;
+    final historical = _seenSessions.add(id) && !next.running;
+    final finished = previous?.running == true && !next.running;
+    final entries = next.entries;
+    var refreshFiles = false;
+    for (final entry in next.updated) {
+      if (entry.id.isNotEmpty &&
+          _logAgentEvents(id, entry.id, entry, historical)) {
+        refreshFiles = true;
       }
-      if (_busy && !running && _mode == AgentMode.agent) {
-        final lastUser = entries.lastIndexWhere((entry) => entry.role == 'user');
-        final counts = {'read': 0, 'write': 0, 'edit': 0, 'append': 0, 'mkdir': 0};
-        var failures = 0;
-        for (final entry in entries.skip(lastUser + 1)) {
-          for (final block in entry.blocks) {
-            final name = block.text == 'edit_lines' ? 'edit' : block.text;
-            if (block.kind != 'tool' || !counts.containsKey(name)) continue;
-            counts[name] = counts[name]! + 1;
-            if (block.status == 'error') failures++;
-          }
-        }
-        widget.session.log(
-          'Agent file calls: read=${counts['read']}, write=${counts['write']}, '
-          'edit=${counts['edit']}, append=${counts['append']}, mkdir=${counts['mkdir']}, failed=$failures',
-        );
-      }
-      setState(() {
-        _entries = entries;
-        _busy = running;
-      });
-      _scrollToEnd();
-      if (refreshFiles) {
-        try {
-          await widget.session.refreshExplorer();
-        } catch (error) {
-          if (mounted) widget.session.log('Solution refresh failed: $error', error: true);
-        }
-      }
-    } catch (_) {
-      // Transient poll failures are ignored; the next tick retries.
     }
-  }
-
-  _ChatEntry _toEntry(Map<String, dynamic> message, int? previousReplyMs) {
-    final info = message['info'];
-    final role = info is Map ? '${info['role'] ?? 'assistant'}' : 'assistant';
-    final blocks = <_Block>[];
-    final parts = message['parts'];
-    if (parts is List) {
-      for (final part in parts) {
-        if (part is! Map) continue;
-        switch (part['type']) {
-          case 'text':
-            final text = '${part['text'] ?? ''}'.trim();
-            if (text.isNotEmpty) {
-              blocks.add((
-                kind: 'text',
-                text: text,
-                status: null,
-                detail: null,
-                output: null,
-              ));
-            }
-          case 'reasoning':
-            final text = '${part['text'] ?? ''}'.trim();
-            if (text.isNotEmpty) {
-              blocks.add((
-                kind: 'reasoning',
-                text: text,
-                status: null,
-                detail: null,
-                output: null,
-              ));
-            }
-          case 'tool':
-            final state = part['state'];
-            final status = state is Map ? '${state['status'] ?? ''}' : '';
-            final input = state is Map ? state['input'] : null;
-            final output = state is Map ? state['output'] : null;
-            final error = state is Map ? state['error'] : null;
-            blocks.add((
-              kind: 'tool',
-              text: '${part['tool'] ?? 'tool'}',
-              status: status.isEmpty ? null : status,
-              detail: _summarizeInput(input),
-              output: (output ?? error) as String?,
-            ));
-          case 'step-start' || 'step-finish' || 'snapshot':
-            break;
-          default:
-            break;
+    if (finished && api.pendingFiles(id).values.any((change) => change.shell)) {
+      refreshFiles = true;
+    }
+    if (finished && _mode == AgentMode.agent) {
+      final lastUser = entries.lastIndexWhere((entry) => entry.role == 'user');
+      final counts = {
+        'read': 0,
+        'write': 0,
+        'edit': 0,
+        'append': 0,
+        'mkdir': 0,
+      };
+      var failures = 0;
+      for (final entry in entries.skip(lastUser + 1)) {
+        for (final block in entry.blocks) {
+          final name = block.text == 'edit_lines' ? 'edit' : block.text;
+          if (block.kind != 'tool' || !counts.containsKey(name)) continue;
+          counts[name] = counts[name]! + 1;
+          if (block.status == 'error') failures++;
+        }
+      }
+      widget.session.log(
+        'Agent file calls: read=${counts['read']}, write=${counts['write']}, '
+        'edit=${counts['edit']}, append=${counts['append']}, mkdir=${counts['mkdir']}, failed=$failures',
+      );
+    }
+    _scrollToEnd();
+    if (refreshFiles) {
+      try {
+        await widget.session.refreshExplorer();
+      } catch (error) {
+        if (mounted && api == _api) {
+          widget.session.log('Solution refresh failed: $error', error: true);
         }
       }
     }
-    final time = info is Map ? info['time'] : null;
-    final created = time is Map ? time['created'] : null;
-    final duration = time is Map ? time['duration'] : null;
-    final diagnostic = info is Map && info['diagnostic'] == true;
-    final createdMs = created is num ? created.toInt() : null;
-    return _ChatEntry(
-      role: role,
-      blocks: blocks,
-      createdMs: createdMs,
-      durationMs: duration is num ? duration.toInt() : null,
-      diagnostic: diagnostic,
-      replyIntervalMs:
-          role == 'assistant' &&
-              !diagnostic &&
-              createdMs != null &&
-              previousReplyMs != null &&
-              createdMs >= previousReplyMs
-          ? createdMs - previousReplyMs
-          : null,
-    );
-  }
-
-  /// One-line summary of a tool call's input: the meaningful argument
-  /// (path, command, pattern) when present, otherwise compact JSON.
-  /// Truncates excessively long values to prevent garbage from bloating the UI.
-  String? _summarizeInput(dynamic input) {
-    if (input is! Map) return null;
-    for (final key in const ['path', 'command', 'pattern', 'workdir']) {
-      final value = input[key];
-      if (value is String && value.isNotEmpty) {
-        final truncated = _truncateArgument(value, 120);
-        return truncated;
-      }
-    }
-    final oldString = input['oldString'];
-    if (oldString is String && oldString.isNotEmpty) {
-      final firstLine = oldString.split('\n').first;
-      return firstLine.length > 120
-          ? '${firstLine.substring(0, 120)}…'
-          : firstLine;
-    }
-    final json = jsonEncode(input);
-    if (json.length > 200) {
-      // Try to format compact JSON for readability, then truncate.
-      final formatted = _compactJsonEncode(input.cast<String, dynamic>());
-      return formatted.length > 120
-          ? '${formatted.substring(0, 120)}…'
-          : formatted;
-    }
-    return json;
-  }
-
-  /// Truncate a string value, replacing repeated patterns with a notice.
-  String _truncateArgument(String value, int maxLen) {
-    if (value.length <= maxLen) return value;
-    // Detect repeated garbage like "#<glob>#<glob>..."
-    final repeated = RegExp(r'^(.+?)\1{5,}$').firstMatch(value.trim());
-    if (repeated != null) {
-      return '${repeated.group(1)!} (repeated ${value.length ~/ repeated.group(1)!.length} times, truncated)';
-    }
-    // Detect very long strings with high character repetition
-    final firstChunk = value.substring(0, maxLen);
-    final lastChar = value.length > maxLen ? '…' : '';
-    return '$firstChunk$lastChar';
-  }
-
-  /// Encode a Map as compact but readable JSON (2-space indent).
-  String _compactJsonEncode(Map<String, dynamic> json) {
-    try {
-      final encoder = const JsonEncoder.withIndent('  ');
-      // Limit depth: only encode top-level and one level deep to avoid huge output.
-      final shallow = <String, dynamic>{};
-      for (final entry in json.entries) {
-        final value = entry.value;
-        if (value is String && value.length > 200) {
-          shallow[entry.key] = '${value.substring(0, 200)}…';
-        } else if (value is Map) {
-          shallow[entry.key] = _flattenMap(value as Map<String, dynamic>);
-        } else {
-          shallow[entry.key] = value;
-        }
-      }
-      return encoder.convert(shallow);
-    } catch (_) {
-      return jsonEncode(json);
-    }
-  }
-
-  /// Flatten a nested map to string values for display.
-  Map<String, dynamic> _flattenMap(Map<String, dynamic> map) {
-    final result = <String, dynamic>{};
-    for (final entry in map.entries) {
-      final value = entry.value;
-      if (value is String) {
-        result[entry.key] = value.length > 200
-            ? '${value.substring(0, 200)}…'
-            : value;
-      } else if (value is Map) {
-        result[entry.key] = '…(${value.length} items)';
-      } else {
-        result[entry.key] = value;
-      }
-    }
-    return result;
   }
 
   bool _logAgentEvents(
     String id,
     String messageId,
-    _ChatEntry entry,
+    AgentEntry entry,
     bool historical,
   ) {
     var changed = false;
     for (final (index, block) in entry.blocks.indexed) {
       final output = block.output;
       if (block.kind == 'tool' && block.status == 'error' && output != null) {
-        final display = output.length > 500 ? '${output.substring(0, 500)}…' : output;
+        final display = output.length > 500
+            ? '${output.substring(0, 500)}…'
+            : output;
         widget.session.logAgentEvent(
-          id, messageId, index, 'Agent [${block.text}]: $display',
+          id,
+          messageId,
+          index,
+          'Agent [${block.text}]: $display',
           historical: historical,
         );
-      } else if (block.kind == 'tool' && block.status == 'completed' &&
-          const {'write', 'edit', 'edit_lines', 'append', 'mkdir'}.contains(block.text)) {
+      } else if (block.kind == 'tool' &&
+          block.status == 'completed' &&
+          const {
+            'write',
+            'edit',
+            'edit_lines',
+            'append',
+            'mkdir',
+          }.contains(block.text)) {
         final fresh = widget.session.logAgentEvent(
-          id, messageId, index,
+          id,
+          messageId,
+          index,
           'Agent [${block.text}] completed: ${block.detail ?? ''}',
-          error: false, historical: historical,
+          error: false,
+          historical: historical,
         );
         changed = changed || fresh;
-      } else if (entry.diagnostic && block.kind == 'text' && block.text.isNotEmpty) {
+      } else if (entry.diagnostic &&
+          block.kind == 'text' &&
+          block.text.isNotEmpty) {
         final text = block.text.trimLeft();
         final detail = text.startsWith('{') && text.contains('"arguments"')
             ? 'Model returned a tool call as text. No action was executed from this text.'
             : text;
         widget.session.logAgentEvent(
-          id, messageId, index, 'Agent: $detail', historical: historical,
+          id,
+          messageId,
+          index,
+          'Agent: $detail',
+          historical: historical,
         );
       }
     }
     return changed;
   }
 
+  Future<String?> _remote(String command, Future<void> stopped) async {
+    if (!mounted || !widget.visible) return null;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    var cancelled = false;
+    Future<T?> ask<T>(WidgetBuilder builder) async {
+      if (!mounted || cancelled || !navigator.mounted) return null;
+      final route = DialogRoute<T>(context: context, builder: builder);
+      unawaited(
+        stopped.then((_) {
+          cancelled = true;
+          if (navigator.mounted && route.isActive) navigator.removeRoute(route);
+        }),
+      );
+      return navigator.push(route);
+    }
+
+    final session = widget.session;
+    unawaited(stopped.then((_) => cancelled = true));
+    await session.sshProfiles.restore();
+    if (!mounted || cancelled || session != widget.session) return null;
+    final profiles = session.sshProfiles.profiles;
+    final profile = await ask<SshProfile>(
+      (ctx) => SimpleDialog(
+        title: const Text('Remote SSH command'),
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: SelectableText(command),
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16),
+            child: Text(
+              'Uses the remote checkout. Files are not synced. Remote changes cannot be undone here. Review output before sharing.',
+            ),
+          ),
+          if (profiles.isEmpty)
+            const ListTile(title: Text('Add a profile in SSH settings first.')),
+          for (final p in profiles)
+            ListTile(
+              title: Text(p.name),
+              subtitle: Text('${p.username}@${p.host}:${p.port}'),
+              onTap: () => Navigator.pop(ctx, p),
+            ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
+    if (profile == null || !mounted || cancelled) return null;
+    return ask<String>(
+      (_) => SshConnectionDialog(
+        session: widget.session,
+        profile: profile,
+        agentCommand: command,
+      ),
+    );
+  }
+
   Future<void> _send() async {
     final api = _api;
     final id = _sessionId;
     final text = _input.text.trim();
-    if (api == null || id == null || text.isEmpty || _busy) return;
+    if (api == null ||
+        id == null ||
+        text.isEmpty ||
+        _busy ||
+        _switching ||
+        _stopping) {
+      return;
+    }
+    _readingHistory.remove(id);
+    final draft = _input.value;
     _input.clear();
-    setState(() {
-      _busy = true;
-      _stickToBottom = true;
-      _entries = [
-        ..._entries,
-        _ChatEntry(
-          role: 'user',
-          createdMs: DateTime.now().millisecondsSinceEpoch,
-          blocks: [
-            (
-              kind: 'text',
-              text: text,
-              status: null,
-              detail: null,
-              output: null,
-            ),
-          ],
-        ),
-      ];
-    });
-    _scrollToEnd();
+    setState(() => _stickToBottom = true);
     try {
+      final modelLabel = ref.read(agentModelProvider(_modelKey(api))).value;
       widget.session.log(
         _mode == AgentMode.chat
             ? 'Chat mode: file tools disabled. Select Agent to modify files.'
-            : 'Agent request: ${_modelLabel ?? 'default model'}, root: ${api.projectRoot}',
+            : 'Agent request: ${modelLabel ?? 'default model'}, root: ${api.projectRoot}',
       );
-      await api.promptAsync(id, text, mode: _mode);
-      await _loadSessions();
+      await api.promptAsync(
+        id,
+        text,
+        mode: _mode,
+        remote: text.startsWith('/ssh ') ? _remote : null,
+      );
     } on OpencodeException catch (e) {
+      if (!mounted || api != _api || id != _sessionId) return;
+      final pending = [
+        draft.text,
+        _input.text,
+      ].where((part) => part.isNotEmpty).join('\n\n');
+      _input.value = TextEditingValue(
+        text: pending,
+        selection: TextSelection.collapsed(offset: pending.length),
+      );
       setState(() {
-        _busy = false;
         _error = e.message;
       });
     }
-    unawaited(_refresh());
+    if (!mounted || api != _api || id != _sessionId) return;
+    await _loadSessions();
   }
 
   Future<void> _abort() async {
     final api = _api;
     final id = _sessionId;
     if (api == null || id == null) return;
-    await api.abort(id);
-    await _refresh();
+    if (_stopping) return;
+    setState(() => _stopping = true);
+    try {
+      await api.abort(id);
+    } catch (error) {
+      if (mounted && api == _api) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Stop failed: $error')));
+      }
+    } finally {
+      if (mounted) setState(() => _stopping = false);
+    }
   }
 
   /// Copy the whole session as a plain-text log: roles, prose, reasoning
@@ -556,7 +633,7 @@ class _AgentPanelState extends State<AgentPanel> {
     final raw = await api.messages(id);
     final buffer = StringBuffer();
     for (final message in raw) {
-      final entry = _toEntry(message, null);
+      final entry = parseAgentEntry(message, null);
       if (entry.blocks.isEmpty) continue;
       buffer.writeln('[${entry.role}]');
       for (final block in entry.blocks) {
@@ -597,35 +674,76 @@ class _AgentPanelState extends State<AgentPanel> {
     final api = _api;
     if (api == null) return;
     final id = await api.createSession(title: 'Tamtoot session');
-    setState(() {
-      _sessionId = id;
-      _entries = const [];
-    });
+    if (!mounted || api != _api) return;
+    setState(() => _selectSession(id));
     await _loadSessions();
-    await _refresh();
   }
 
   Future<void> _deleteSession() async {
     final api = _api;
     final id = _sessionId;
     if (api == null || id == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete this session?'),
+        content: const Text(
+          'This removes the conversation, draft and undo snapshots. Project files stay unchanged.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        confirmed != true ||
+        api != _api ||
+        id != _sessionId ||
+        _busy) {
+      return;
+    }
     await api.deleteSession(id);
     if (!mounted || _api != api || _sessionId != id) return;
     setState(() {
-      _sessionId = null;
-      _entries = const [];
-      _busy = false;
+      _selectSession(null, discard: true);
       _error = null;
     });
     await _loadSessions();
+    if (!mounted || api != _api) return;
     if (_sessionId == null) await _newSession();
-    await _refresh();
+  }
+
+  Future<void> _changeSession(Future<void> Function() change) async {
+    if (_switching || _busy || _starting || _stopping) return;
+    setState(() => _switching = true);
+    try {
+      await change();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _switching = false);
+    }
   }
 
   void _scrollToEnd() {
     if (!_stickToBottom) return;
+    final id = _sessionId;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scroll.hasClients) {
+      if (mounted &&
+          id == _sessionId &&
+          _stickToBottom &&
+          _scroll.positions.length == 1) {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
       }
     });
@@ -634,44 +752,94 @@ class _AgentPanelState extends State<AgentPanel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final locked =
+        _busy || _starting || _switching || _stopping || _api == null;
+    final editor = widget.session.documents.active?.editor;
+    final view = View.of(context);
+    final compact =
+        MediaQuery.sizeOf(context).height -
+            view.viewInsets.bottom / view.devicePixelRatio <
+        450;
+    final api = _api;
+    final id = _sessionId;
+    final modelLabel = api == null
+        ? null
+        : ref.watch(agentModelProvider(_modelKey(api))).value;
+    final omitted = api == null || id == null ? 0 : api.omittedFiles(id);
+    final pending = api == null || id == null ? 0 : api.pendingCount(id);
+    final AgentThread? thread = widget.visible && api != null && id != null
+        ? (api: api, id: id)
+        : null;
+    var hasFiles = false;
+    if (thread != null) {
+      final provider = agentTimelineProvider(thread);
+      final status = ref.watch(
+        provider.select(
+          (value) => (
+            idleRevision: value.value?.running == true
+                ? null
+                : value.value?.revision,
+            files: value.value?.files.isNotEmpty ?? false,
+          ),
+        ),
+      );
+      hasFiles = status.files;
+      ref.listen(provider, (before, after) {
+        final next = after.asData?.value;
+        if (next != null) unawaited(_onTimeline(thread, before?.value, next));
+      });
+    }
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.only(left: 12, right: 4),
           child: Row(
             children: [
-              const Icon(Icons.smart_toy_outlined, size: 18),
-              const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  _modelLabel == null ? 'Agent' : 'Agent — $_modelLabel',
-                  style: theme.textTheme.titleSmall,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              if (_sessions.length > 1)
-                Flexible(
-                  child: DropdownButton<String>(
-                    isExpanded: true,
-                    value: _sessionId,
-                    hint: const Text('Session'),
-                    items: [
-                      for (final s in _sessions)
-                        DropdownMenuItem(
-                          value: s['id'] as String,
+                child: PopupMenuButton<String>(
+                  tooltip: modelLabel ?? 'Model and sessions',
+                  onSelected: (value) => _changeSession(() async {
+                    setState(() => _selectSession(value));
+                  }),
+                  itemBuilder: (_) => [
+                    PopupMenuItem<String>(
+                      enabled: false,
+                      child: Text(modelLabel ?? 'Agent'),
+                    ),
+                    for (final item in _sessions)
+                      CheckedPopupMenuItem<String>(
+                        value: item['id'] as String,
+                        checked: item['id'] == _sessionId,
+                        enabled: !locked,
+                        child: Text(
+                          _sessionLabel(item),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                  ],
+                  child: SizedBox(
+                    height: 44,
+                    child: Row(
+                      children: [
+                        Flexible(
                           child: Text(
-                            '${s['title'] ?? s['id']}',
+                            _sessions.length > 1
+                                ? '${_sessions.where((s) => s['id'] == id).firstOrNull?['title'] ?? 'Sessions'}'
+                                : modelLabel ?? 'Session',
+                            style: theme.textTheme.titleSmall,
+                            maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                    ],
-                    onChanged: (value) {
-                      setState(() => _sessionId = value);
-                      _refresh();
-                    },
+                        const Icon(Icons.expand_more, size: 18),
+                      ],
+                    ),
                   ),
                 ),
+              ),
               DropdownButton<AgentMode>(
+                underline: const SizedBox.shrink(),
                 value: _mode,
                 items: const [
                   DropdownMenuItem(
@@ -684,33 +852,52 @@ class _AgentPanelState extends State<AgentPanel> {
                     ? null
                     : (value) => setState(() => _mode = value!),
               ),
-              IconButton(
-                tooltip: 'Delete session',
-                onPressed: _sessionId == null ? null : _deleteSession,
-                icon: const Icon(Icons.delete_outline, size: 18),
-              ),
-              IconButton(
-                tooltip: 'New session',
-                onPressed: _api == null ? null : _newSession,
-                icon: const Icon(Icons.add, size: 18),
-              ),
-              IconButton(
-                tooltip: 'Copy session log',
-                onPressed: _api == null ? null : _copyLog,
-                icon: const Icon(Icons.copy_all_outlined, size: 18),
-              ),
-              IconButton(
-                tooltip: 'Restart engine and check file access',
-                onPressed: _busy || _starting ? null : () {
-                  setState(() {
-                    _sessionId = null;
-                    _modelLabel = null;
-                  });
-                  final path = _projectPath;
-                  if (path != null) OpencodeEngine.restart(path);
-                  _start();
+              PopupMenuButton<String>(
+                tooltip: 'Session actions',
+                onSelected: (action) {
+                  switch (action) {
+                    case 'files':
+                      if (thread != null) unawaited(_reviewFiles(thread));
+                    case 'new':
+                      unawaited(_changeSession(_newSession));
+                    case 'delete':
+                      unawaited(_changeSession(_deleteSession));
+                    case 'copy':
+                      unawaited(_copyLog());
+                    case 'restart':
+                      final path = _projectPath;
+                      if (path == null || locked) return;
+                      OpencodeEngine.restart(path);
+                      unawaited(_start());
+                  }
                 },
-                icon: const Icon(Icons.refresh, size: 18),
+                itemBuilder: (_) => [
+                  if (hasFiles)
+                    const PopupMenuItem(
+                      value: 'files',
+                      child: Text('Latest files and Git diff'),
+                    ),
+                  PopupMenuItem(
+                    value: 'new',
+                    enabled: !locked,
+                    child: const Text('New session'),
+                  ),
+                  PopupMenuItem(
+                    value: 'copy',
+                    enabled: _sessionId != null,
+                    child: const Text('Copy session log'),
+                  ),
+                  PopupMenuItem(
+                    value: 'restart',
+                    enabled: !locked,
+                    child: const Text('Restart engine and check file access'),
+                  ),
+                  PopupMenuItem(
+                    value: 'delete',
+                    enabled: !locked && _sessionId != null,
+                    child: const Text('Delete session'),
+                  ),
+                ],
               ),
               if (widget.onClose != null)
                 CloseButton(onPressed: widget.onClose),
@@ -754,37 +941,67 @@ class _AgentPanelState extends State<AgentPanel> {
         Expanded(
           child: _error != null
               ? _ErrorView(message: _error!, busy: _starting, onRetry: _start)
-              : _entries.isEmpty
-              ? Center(
-                  child: Text(
-                    _starting
-                        ? 'Starting the agent engine…'
-                        : 'Ask the agent to change something in this project.',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                )
-              : ListView.builder(
-                  controller: _scroll,
-                  padding: const EdgeInsets.all(12),
-                  itemCount: _entries.length,
-                  itemBuilder: (_, index) => _EntryView(entry: _entries[index]),
+              : thread == null
+              ? (_starting
+                    ? const Center(child: CircularProgressIndicator())
+                    : const SizedBox.shrink())
+              : _ConversationView(
+                  key: ValueKey(thread),
+                  thread: thread,
+                  scroll: _scroll,
+                  stickToBottom: _stickToBottom,
+                  onJump: () {
+                    _readingHistory.remove(thread.id);
+                    setState(() => _stickToBottom = true);
+                    _scrollToEnd();
+                  },
+                  onReuse: (text) => _expandDraft(previous: text),
                 ),
         ),
-        if (_busy) ...[
-          if (_entries
-                  .where((entry) => entry.role == 'user')
-                  .lastOrNull
-                  ?.createdMs
-              case final int startedMs)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              child: Text(
-                'Elapsed: ${_formatAgentDuration(DateTime.now().millisecondsSinceEpoch - startedMs)}',
-                style: theme.textTheme.labelSmall,
-              ),
-            ),
-          const LinearProgressIndicator(minHeight: 2),
-        ],
+        if (!_busy && api != null && id != null && api.partialReview(id))
+          Text(
+            'Terminal snapshot incomplete. Some files could not be tracked.',
+            style: theme.textTheme.bodySmall,
+          ),
+        if (omitted > 0 && !_busy)
+          Text(
+            'Snapshot limit reached. Undo unavailable for $omitted files.',
+            style: theme.textTheme.bodySmall,
+          ),
+        if (api != null &&
+            id != null &&
+            !_busy &&
+            (pending > 0 || api.checkpoints(id).isNotEmpty))
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (api.checkpoints(id).isNotEmpty)
+                IconButton(
+                  tooltip: 'Restore checkpoint',
+                  icon: const Icon(Icons.restore),
+                  onPressed: () async {
+                    await showAgentCheckpoints(
+                      context,
+                      widget.session,
+                      api,
+                      id,
+                    );
+                    if (mounted) setState(() {});
+                  },
+                ),
+              if (pending > 0)
+                TextButton.icon(
+                  icon: const Icon(Icons.difference_outlined, size: 18),
+                  label: Text('Review changes · $pending'),
+                  onPressed: () async {
+                    await showAgentChanges(context, widget.session, api, id);
+                    if (mounted) setState(() {});
+                  },
+                ),
+            ],
+          ),
+        if (_busy && thread != null)
+          _TurnStatus(thread: thread, stopping: _stopping),
         const Divider(height: 1),
         Padding(
           padding: const EdgeInsets.all(8),
@@ -812,13 +1029,59 @@ class _AgentPanelState extends State<AgentPanel> {
                   child: TextField(
                     controller: _input,
                     minLines: 1,
-                    maxLines: 6,
+                    maxLines: compact ? 2 : 6,
                     textInputAction: TextInputAction.newline,
-                    enabled: _api != null,
-                    decoration: const InputDecoration(
+                    enabled: _sessionId != null && !_switching,
+                    decoration: InputDecoration(
+                      prefixIcon: PopupMenuButton<String>(
+                        tooltip: 'Draft and editor context',
+                        icon: const Icon(Icons.add_circle_outline, size: 21),
+                        onSelected: (action) {
+                          if (action == 'ssh') {
+                            _input.text = '/ssh ${_input.text}';
+                            _input.selection = TextSelection.collapsed(
+                              offset: _input.text.length,
+                            );
+                          } else if (action == 'expand') {
+                            unawaited(_expandDraft());
+                          } else {
+                            _insertContext(action);
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          if (_mode == AgentMode.agent)
+                            const PopupMenuItem(
+                              value: 'ssh',
+                              child: Text('Remote command · SSH'),
+                            ),
+                          const PopupMenuItem(
+                            value: 'expand',
+                            child: Text('Edit full screen'),
+                          ),
+                          const PopupMenuItem(
+                            value: 'optimize',
+                            child: Text('Optimize performance'),
+                          ),
+                          const PopupMenuItem(
+                            value: 'riverpod',
+                            child: Text('Refactor with Riverpod'),
+                          ),
+                          if (editor != null) ...[
+                            const PopupMenuItem(
+                              value: 'file',
+                              child: Text('File and line number'),
+                            ),
+                            PopupMenuItem(
+                              value: 'selection',
+                              enabled: !editor.selection.isCollapsed,
+                              child: const Text('Selected code'),
+                            ),
+                          ],
+                        ],
+                      ),
                       hintText: 'Message the agent…',
                       isDense: true,
-                      border: OutlineInputBorder(),
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                 ),
@@ -827,243 +1090,20 @@ class _AgentPanelState extends State<AgentPanel> {
               _busy
                   ? IconButton(
                       tooltip: 'Abort',
-                      onPressed: _abort,
+                      onPressed: _stopping ? null : _abort,
                       icon: const Icon(Icons.stop_circle_outlined),
                     )
                   : IconButton(
                       tooltip: 'Send',
-                      onPressed: _api == null ? null : _send,
+                      onPressed: _sessionId == null || _switching || _stopping
+                          ? null
+                          : _send,
                       icon: const Icon(Icons.send),
                     ),
             ],
           ),
         ),
       ],
-    );
-  }
-}
-
-String _formatAgentDuration(int milliseconds) {
-  final seconds = Duration(milliseconds: milliseconds).inSeconds;
-  if (seconds <= 0) return '<1 s';
-  if (seconds < 60) return '$seconds s';
-  final minutes = seconds ~/ 60;
-  if (minutes < 60) return '$minutes min ${seconds % 60} s';
-  return '${minutes ~/ 60} h ${minutes % 60} min';
-}
-
-class _EntryView extends StatelessWidget {
-  const _EntryView({required this.entry});
-  final _ChatEntry entry;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isUser = entry.role == 'user';
-    return Align(
-      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: const EdgeInsets.all(10),
-        constraints: const BoxConstraints(maxWidth: 560),
-        decoration: BoxDecoration(
-          color: isUser
-              ? theme.colorScheme.primaryContainer
-              : theme.colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (entry.durationMs != null || entry.replyIntervalMs != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Text(
-                  [
-                    if (entry.durationMs case final int duration)
-                      '${isUser ? 'Total' : 'Model response'}: ${_formatAgentDuration(duration)}',
-                    if (entry.replyIntervalMs case final int interval)
-                      'Between response starts: ${_formatAgentDuration(interval)}',
-                  ].join(' · '),
-                  style: theme.textTheme.labelSmall,
-                ),
-              ),
-            for (final block in entry.blocks)
-              switch (block.kind) {
-                'tool' => _ToolBlock(block: block),
-                'reasoning' => _ReasoningBlock(text: block.text),
-                _ => MarkdownBody(
-                  data: block.text,
-                  selectable: true,
-                  styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
-                    p: theme.textTheme.bodyMedium,
-                    code: theme.textTheme.bodySmall?.copyWith(
-                      fontFamily: 'monospace',
-                      backgroundColor: theme.colorScheme.surfaceContainer,
-                    ),
-                    codeblockDecoration: BoxDecoration(
-                      color: theme.colorScheme.surfaceContainer,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                  ),
-                ),
-              },
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Collapsible reasoning block — long chains of thought stay out of the way.
-class _ReasoningBlock extends StatelessWidget {
-  const _ReasoningBlock({required this.text});
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Theme(
-      data: theme.copyWith(dividerColor: Colors.transparent),
-      child: ExpansionTile(
-        dense: true,
-        tilePadding: EdgeInsets.zero,
-        childrenPadding: EdgeInsets.zero,
-        title: Text(
-          'Reasoning',
-          style: theme.textTheme.bodySmall?.copyWith(
-            fontStyle: FontStyle.italic,
-            color: theme.colorScheme.outline,
-          ),
-        ),
-        children: [
-          Align(
-            alignment: Alignment.centerLeft,
-            child: SelectableText(
-              text,
-              style: theme.textTheme.bodySmall?.copyWith(
-                fontStyle: FontStyle.italic,
-                color: theme.colorScheme.outline,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Structured tool block: name, live status, a one-line input summary and
-/// expandable output. Running tools stay expanded, completed ones collapse.
-class _ToolBlock extends StatelessWidget {
-  const _ToolBlock({required this.block});
-  final _Block block;
-
-  /// Format tool output for readability: format JSON, truncate garbage.
-  String _formatOutput(_Block block) {
-    final raw = block.output!;
-    // Truncate excessively long outputs (model generated garbage)
-    if (raw.length > 10000) {
-      final truncated = raw.substring(0, 10000);
-      return '$truncated\n\n[Output truncated: ${raw.length} chars total. Only first 10000 shown.]';
-    }
-    // Try to parse and re-format JSON for readability
-    try {
-      final parsed = jsonDecode(raw);
-      if (parsed is Map || parsed is List) {
-        // It's JSON - format it nicely
-        final formatted = const JsonEncoder.withIndent('  ').convert(parsed);
-        return formatted;
-      }
-    } catch (_) {
-      // Not JSON, use as-is
-    }
-    // Check for repeated garbage patterns in non-JSON output
-    final repeated = RegExp(r'^(.+?)\1{10,}$').firstMatch(raw.trim());
-    if (repeated != null) {
-      final pattern = repeated.group(1)!;
-      final count = raw.length ~/ pattern.length;
-      return '$pattern (repeated ~$count times — model output corruption, truncated)';
-    }
-    return raw;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final running = block.status == 'running' || block.status == 'pending';
-    final failed = block.status == 'error';
-    final icon = running
-        ? SizedBox(
-            width: 13,
-            height: 13,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: theme.colorScheme.outline,
-            ),
-          )
-        : Icon(
-            failed ? Icons.error_outline : Icons.build_outlined,
-            size: 13,
-            color: failed ? theme.colorScheme.error : theme.colorScheme.outline,
-          );
-    return Theme(
-      data: theme.copyWith(dividerColor: Colors.transparent),
-      child: ExpansionTile(
-        dense: true,
-        tilePadding: EdgeInsets.zero,
-        childrenPadding: EdgeInsets.zero,
-        initiallyExpanded: running,
-        title: Row(
-          children: [
-            icon,
-            const SizedBox(width: 4),
-            Flexible(
-              child: Text(
-                '${block.text}${block.status == null ? '' : ' — ${block.status}'}',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: failed ? theme.colorScheme.error : null,
-                ),
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-        subtitle: block.detail == null
-            ? null
-            : Text(
-                block.detail!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.outline,
-                  fontFamily: 'monospace',
-                  fontSize: 11,
-                ),
-              ),
-        children: [
-          if (block.output != null && block.output!.isNotEmpty)
-            Container(
-              width: double.infinity,
-              margin: const EdgeInsets.only(bottom: 6),
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainer,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              constraints: const BoxConstraints(maxHeight: 220),
-              child: SingleChildScrollView(
-                child: SelectableText(
-                  _formatOutput(block),
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontFamily: 'monospace',
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
     );
   }
 }

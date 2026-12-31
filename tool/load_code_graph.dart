@@ -5,7 +5,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
-import '../lib/core/opencode/tools.dart';
+import 'package:tamtoot/core/opencode/tools.dart';
 
 part 'graph_load/worker.dart';
 

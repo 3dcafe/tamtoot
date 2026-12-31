@@ -14,7 +14,9 @@ String? _sdkDirectory() {
   ]) {
     if (path == null || !Directory(path).isAbsolute) continue;
     if (File('$path/lib/core/core.dart').existsSync() &&
-        File('$path/version').existsSync()) return Directory(path).absolute.path;
+        File('$path/version').existsSync()) {
+      return Directory(path).absolute.path;
+    }
   }
   return null;
 }
@@ -330,7 +332,9 @@ class _SemanticVisitor extends RecursiveAstVisitor<void> {
         for (final type in parent.allSupertypes) {
           for (final inherited in type.element.methods) {
             if (inherited.isStatic || inherited.name != method.name ||
-                (inherited.isPrivate && inherited.library != method.library)) continue;
+                (inherited.isPrivate && inherited.library != method.library)) {
+              continue;
+            }
             edge(node,key(inherited),bases.contains(type.element) ? 'overrides' : 'implements');
           }
         }

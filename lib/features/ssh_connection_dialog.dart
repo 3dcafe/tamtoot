@@ -98,7 +98,9 @@ class SshConnectionDialog extends StatefulWidget {
     required this.session,
     required this.profile,
     this.createTransport,
+    this.agentCommand,
   });
+  final String? agentCommand;
   final IdeSession session;
   final SshProfile profile;
   final SshTransport Function()? createTransport;
@@ -122,6 +124,7 @@ class _SshConnectionDialogState extends State<SshConnectionDialog> {
   @override
   void initState() {
     super.initState();
+    command.text = widget.agentCommand ?? "";
     _connect();
   }
 
@@ -334,6 +337,7 @@ class _SshConnectionDialogState extends State<SshConnectionDialog> {
     try {
       final channel = await protocol.openExec(
         command.text,
+        timeout: Duration(minutes: widget.agentCommand == null ? 1 : 10),
         cancellation: cancellation,
         onOutput: (output) {
           if (!mounted || generation != _generation) return;
@@ -460,6 +464,7 @@ class _SshConnectionDialogState extends State<SshConnectionDialog> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: command,
+                  readOnly: widget.agentCommand != null,
                   minLines: 1,
                   maxLines: 3,
                   maxLength: 8192,
@@ -489,6 +494,24 @@ class _SshConnectionDialogState extends State<SshConnectionDialog> {
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 12),
                   child: LinearProgressIndicator(),
+                ),
+              if (widget.agentCommand != null && result != null)
+                FilledButton.tonal(
+                  onPressed: () {
+                    final completed = result!;
+                    final output = [
+                      if (!completed.succeeded)
+                        'Exit code: ${completed.exitStatus ?? completed.exitSignal}',
+                      'Remote SSH · ${widget.profile.name}',
+                      for (final stream in [_stdout, _stderr])
+                        if (stream.total > 0)
+                          stream.text.length > 3000
+                              ? '[tail] ${stream.text.substring(stream.text.length - 3000)}'
+                              : stream.text,
+                    ].join('\n');
+                    Navigator.pop(context, output);
+                  },
+                  child: const Text('Share output with agent'),
                 ),
               if (_stdout.total > 0) _output('stdout', _stdout),
               if (_stderr.total > 0) _output('stderr', _stderr),

@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import '../lib/core/opencode/tools.dart';
+import 'package:tamtoot/core/opencode/tools.dart';
 
 /// Read-only stdio server for the current working directory.
 Future<void> main() async {

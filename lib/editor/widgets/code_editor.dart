@@ -158,7 +158,17 @@ class CodeEditor extends StatefulWidget {
   State<CodeEditor> createState() => _CodeEditorState();
 }
 
-class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
+class _CodeEditorState extends State<CodeEditor>
+    with WidgetsBindingObserver
+    implements TextInputClient {
+  bool get _android => defaultTargetPlatform == TargetPlatform.android;
+
+  @override
+  void didChangeMetrics() {
+    // Scaffold consumes the keyboard inset before the editor sees MediaQuery.
+    if (_android && mounted && _focus.hasFocus) _repaint();
+  }
+
   final _syntax = DocumentSyntax();
   final _layouts = LineLayoutCache();
   final _focus = FocusNode(debugLabel: 'Code editor');
@@ -226,6 +236,7 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _graphSubscription = codeGraphChanges.listen((root) {
       if (mounted && root == _hintFile?.$1) _syncHints(refresh:true);
     });
@@ -252,7 +263,13 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
       _layouts.clear();
       _scheduleReveal();
       _completions = const [];
-      if (_focus.hasFocus) _attach();
+      if (_focus.hasFocus) {
+        if (_android && View.of(context).viewInsets.bottom == 0) {
+          _syncIme();
+        } else {
+          _attach();
+        }
+      }
     }
     if (_editor.readOnly) {
       _connection?.close();
@@ -516,7 +533,9 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
     final doc = widget.session.documents.active;
     final uri = doc?.uri;
     if (doc == null || doc.editor != _editor || uri == null ||
-        uri.scheme != 'file' || !supportsCallHints(uri.path) || doc.dirty) return null;
+        uri.scheme != 'file' || !supportsCallHints(uri.path) || doc.dirty) {
+      return null;
+    }
     for (final root in widget.session.workspaceRoots) {
       if (root.scheme != 'file' || root.authority != uri.authority) continue;
       final base = root.path.endsWith('/') ? root.path : '${root.path}/';
@@ -558,7 +577,9 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
         if (offset > 0 && shift != 0) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || request != _hintRequest || !_scroll.hasClients ||
-                _scroll.offset != offset) return;
+                _scroll.offset != offset) {
+              return;
+            }
             _scroll.jumpTo((offset+shift*_lineHeight).clamp(0,_scroll.position.maxScrollExtent));
           });
         }
@@ -611,7 +632,9 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
           )),
         );
     if (!mounted || call == null || file != _savedFile() ||
-        !_hints.values.any((rows) => identical(rows,calls) || rows.contains(call))) return;
+        !_hints.values.any((rows) => identical(rows,calls) || rows.contains(call))) {
+      return;
+    }
     final uri = Uri.directory(file.$1).resolveUri(Uri(pathSegments:call.path.split('/')));
     await widget.session.jumpToSource(uri,call.line,call.column,
         identifier:call.target.split('.').last);
@@ -663,7 +686,7 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
     try {
       final results = await editorLocations(file.$1,file.$2,name,point.line,match.start,
           usages:usages);
-      if (!current()) return;
+      if (!mounted || !current()) return;
       if (results.isEmpty) {
         notice('No indexed ${usages ? "usages" : "definition"} for $name.');
         return;
@@ -949,6 +972,10 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
 
   void _select(int start, int end) => _editor.select(start, end);
   void _tap(Offset position) {
+    if (_android && position.dx < 60) {
+      _toggleFold(position);
+      return;
+    }
     _focus.requestFocus();
     _attach();
     if (position.dx < 60) {
@@ -965,6 +992,7 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
   }
 
   void _word(Offset point) {
+    if (_android && point.dx < 60) return;
     _focus.requestFocus();
     _attach();
     final offset = _offsetAt(point);
@@ -1051,6 +1079,26 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
 
   Widget _keyboardDismissBar() {
     final theme = widget.session.theme;
+    final navigation = <Widget>[
+      IconButton(
+        tooltip:'Go to Definition',
+        visualDensity:VisualDensity.compact,
+        onPressed:() => _lookup(usages:false),
+        icon:const Icon(Icons.open_in_new,size:19),
+      ),
+      IconButton(
+        tooltip:'Rename Symbol',
+        visualDensity:VisualDensity.compact,
+        onPressed:() => _lookup(usages:false,rename:true),
+        icon:const Icon(Icons.drive_file_rename_outline,size:19),
+      ),
+      IconButton(
+        tooltip:'Find All Usages',
+        visualDensity:VisualDensity.compact,
+        onPressed:() => _lookup(usages:true),
+        icon:const Icon(Icons.manage_search,size:21),
+      ),
+    ];
     return Material(
       color: Color(theme.color('panel')),
       elevation: 2,
@@ -1065,36 +1113,52 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
             height: 40,
             child: Row(
               children: [
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    'Клавиатура',
-                    overflow:TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Color(theme.color('muted')),
+                if (_android)
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      primary: false,
+                      child: Row(
+                        children: [
+                          IconButton(
+                            tooltip: 'Indent',
+                            onPressed: _editor.selection.isCollapsed
+                                ? () => _editor.replaceSelection(
+                                    _editor.insertSpaces ? ' ' * _editor.tabSize : '\t',
+                                  )
+                                : null,
+                            icon: const Icon(Icons.keyboard_tab, size: 20),
+                          ),
+                          for (final symbol in const ['{', '}', '(', ')', '[', ']', ';', '=', '<', '>', '/', '_'])
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(40, 40),
+                                padding: EdgeInsets.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: () => _editing.type(_editor, widget.language, symbol),
+                              child: Text(symbol, style: const TextStyle(fontFamily: 'monospace', fontSize: 17)),
+                            ),
+                          ...navigation,
+                        ],
+                      ),
+                    ),
+                  )
+                else ...[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      'Клавиатура',
+                      overflow:TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Color(theme.color('muted')),
+                      ),
                     ),
                   ),
-                ),
-                const Spacer(),
-                IconButton(
-                  tooltip:'Go to Definition',
-                  visualDensity:VisualDensity.compact,
-                  onPressed:() => _lookup(usages:false),
-                  icon:const Icon(Icons.open_in_new,size:19),
-                ),
-                IconButton(
-                  tooltip:'Rename Symbol',
-                  visualDensity:VisualDensity.compact,
-                  onPressed:() => _lookup(usages:false,rename:true),
-                  icon:const Icon(Icons.drive_file_rename_outline,size:19),
-                ),
-                IconButton(
-                  tooltip:'Find All Usages',
-                  visualDensity:VisualDensity.compact,
-                  onPressed:() => _lookup(usages:true),
-                  icon:const Icon(Icons.manage_search,size:21),
-                ),
+                  const Spacer(),
+                  ...navigation,
+                ],
                 IconButton(
                   tooltip: 'Скрыть клавиатуру',
                   visualDensity: VisualDensity.compact,
@@ -1122,7 +1186,9 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
         _isTouchPlatform &&
         !_editor.readOnly &&
         _focus.hasFocus &&
-        (keyboardVisible || _connection != null);
+        (_android
+            ? View.of(context).viewInsets.bottom > 0
+            : keyboardVisible || _connection != null);
     final editor = LayoutBuilder(
       builder: (context, constraints) {
         _height = constraints.maxHeight;
@@ -1189,7 +1255,7 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
                       _dragAnchor = null;
                       return;
                     }
-                    _focus.requestFocus();
+                    if (!_android || e.localPosition.dx >= 60) _focus.requestFocus();
                     if (e.localPosition.dx < 60) {
                       _dragAnchor = null;
                       return;
@@ -1238,12 +1304,12 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
                     children: [
                       Scrollbar(
                         controller: _horizontal,
-                        thumbVisibility: true,
+                        thumbVisibility: !_android,
                         notificationPredicate: (n) =>
                             n.metrics.axis == Axis.horizontal,
                         child: Scrollbar(
                           controller: _scroll,
-                          thumbVisibility: true,
+                          thumbVisibility: !_android,
                           notificationPredicate: (n) =>
                               n.metrics.axis == Axis.vertical,
                           child: SingleChildScrollView(
@@ -1279,6 +1345,7 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
                                     : 0,
                                 lineHeight: _lineHeight,
                                 focused: _focus.hasFocus,
+                                highlightLine: !_android || showDismiss,
                                 composing: _ime.composing,
                                 visibleLines: visibleLines,
                                 foldRegions: foldRegions,
@@ -1304,12 +1371,12 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
         );
       },
     );
-    if (!showDismiss) return editor;
+    if (!_android && !showDismiss) return editor;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Expanded(child: editor),
-        _keyboardDismissBar(),
+        if (showDismiss) _keyboardDismissBar(),
       ],
     );
   }
@@ -1481,6 +1548,10 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
   @override
   void connectionClosed() {
     _connection = null;
+    if (_android) {
+      _repaint();
+      return;
+    }
     _scheduleAttach();
   }
 
@@ -1508,6 +1579,7 @@ class _CodeEditorState extends State<CodeEditor> implements TextInputClient {
   @override
   void dispose() {
     _hintTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _graphSubscription?.cancel();
     _namingTimer?.cancel();
     _layouts.clear();

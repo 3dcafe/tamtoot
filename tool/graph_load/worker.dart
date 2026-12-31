@@ -52,7 +52,7 @@ class _LoadSuite {
 
   Future<String> call(String op,[String? symbol]) async {
     try {
-      final result = await graph.execute({'operation':op,if (symbol != null) 'symbol':symbol},context);
+      final result = await graph.execute({'operation':op,'symbol':?symbol},context);
       return result.content;
     } catch (_) {
       failureCode = 'REQUEST';
@@ -83,7 +83,9 @@ class _LoadSuite {
               m['compactFailuresThisSession'] == 0 && m['profileSaveErrorsThisSession'] == 0,
               'WRITE','$name $m');
           if (m['writePending'] == true || m['background'] != 'idle' ||
-              m['cleanupJobs'] != 0) ready = false;
+              m['cleanupJobs'] != 0) {
+            ready = false;
+          }
         }
         if (ready) {
           // A poll may have raced the final checkpoint of an LSP session.
@@ -119,8 +121,10 @@ class _LoadSuite {
       final group = options['group'];
       require(line.contains('$group/$group files, pending 0') &&
           line.contains(' 0 errors,'),'LSP_READY',line);
-      if (warm) require(line.startsWith('- ') &&
+      if (warm) {
+        require(line.startsWith('- ') &&
           line.contains('cache restored, reused at startup: $group,'),'LSP_REUSE',line);
+      }
     }
     if (warm) {
       require(status.contains('parsed 0, removed 0') &&

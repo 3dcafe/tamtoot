@@ -270,7 +270,9 @@ void _serveGraph((String, SendPort,String?) init) {
             !_ProjectIndex.manifest.hasMatch(event.path) &&
             !event.path.endsWith('package_config.json') &&
             !event.path.endsWith('analysis_options.yaml') &&
-            !event.path.endsWith('pubspec.yaml')) return;
+            !event.path.endsWith('pubspec.yaml')) {
+          return;
+        }
         dirty.add(event.path);
       } else {
         structural = true;
@@ -470,7 +472,7 @@ class _ProjectIndex {
           'No verified generation yet. Retry after startup.';
     }
     if (!_partialLinked) {
-      this._link();
+      _link();
       _partialLinked = true;
     }
     return 'Restoring semantic index. Partial results. Retry when ready.\n'
@@ -556,7 +558,9 @@ class _ProjectIndex {
         final file = File('$root/${e.key}');
         try {
           if (FileSystemEntity.typeSync(file.path,followLinks:false) !=
-              FileSystemEntityType.file) throw const FormatException();
+              FileSystemEntityType.file) {
+            throw const FormatException();
+          }
           final stat = file.statSync();
           final revised = bytes - stamps[e.key]!.$1 + stat.size;
           if (revised > 32 * 1024 * 1024) {
@@ -628,7 +632,7 @@ class _ProjectIndex {
           }
           bytes += size;
           final stamp = (size, stat.modified, stat.changed);
-          if (!verify && !dirty!.contains(entity.path) && stamps[path] == stamp &&
+          if (!verify && !dirty.contains(entity.path) && stamps[path] == stamp &&
               units.containsKey(path)) {
             seen.add(path);
             continue;
@@ -670,7 +674,7 @@ class _ProjectIndex {
     }
     final localCount = seen.length;
     final localChanged = changed > 0;
-    changed += this._loadPackages(currentPackage, seen, bytes, force, verify,buffer);
+    changed += _loadPackages(currentPackage, seen, bytes, force, verify,buffer);
     if (_starting) _startupBuffer = buffer.capacity;
     buffer.release();
     final stale = units.keys.where((path) => !seen.contains(path)).toList();
@@ -702,7 +706,7 @@ class _ProjectIndex {
           ]);
           _analysisStarted = true;
         }
-        this._link();
+        _link();
       } finally {
         _starting = false;
       }
@@ -739,7 +743,9 @@ class _ProjectIndex {
         if (match == null) continue;
         final caller = match[1]!;
         if (!units.containsKey(caller) || caller.startsWith('package:') ||
-            !seen.add((line,name,edge.from,edge.location))) continue;
+            !seen.add((line,name,edge.from,edge.location))) {
+          continue;
+        }
         rows.add([line,_bare(edge.from),name,caller,int.parse(match[2]!)-1,
           (int.tryParse(match[3] ?? '') ?? 1)-1]);
       }
@@ -775,7 +781,7 @@ class _ProjectIndex {
           entry.key: entry.value.disk.store?.metrics,
       });
     }
-    if (lsp.needsLink) this._link();
+    if (lsp.needsLink) _link();
     if (op == 'lenses') return _callHints(symbol);
     if (op == 'navigate') return (navigation ??= _NavigationIndex(this)).lookup(symbol);
     if (op == 'rename') {

@@ -55,7 +55,9 @@ class _CacheMetrics {
   static _CacheMetrics load(Directory directory, File file) {
     try {
       if (FileSystemEntity.typeSync(directory.path,followLinks:false) !=
-          FileSystemEntityType.directory) return _CacheMetrics();
+          FileSystemEntityType.directory) {
+        return _CacheMetrics();
+      }
       if (FileSystemEntity.typeSync(file.path,followLinks:false) !=
           FileSystemEntityType.file || file.lengthSync() > 8192) {
         return _CacheMetrics();

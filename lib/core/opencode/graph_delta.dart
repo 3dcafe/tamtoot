@@ -98,9 +98,13 @@ class _DeltaStore {
     if ((_loaded?.pending ?? 0) == 0) return;
     try {
       if (FileSystemEntity.typeSync(directory.path,followLinks:false) !=
-          FileSystemEntityType.directory) return;
+          FileSystemEntityType.directory) {
+        return;
+      }
       if (FileSystemEntity.typeSync(_profile.path,followLinks:false) ==
-          FileSystemEntityType.link) return;
+          FileSystemEntityType.link) {
+        return;
+      }
       _replace(_profile,_perf.encode());
     } on FileSystemException {
       _perf.saveErrors++;
@@ -118,7 +122,7 @@ class _DeltaStore {
     final p = _limits;
     return {
       ..._perf.report,
-      'background':this._backgroundState,'discardedThisSession':_discarded,
+      'background':_backgroundState,'discardedThisSession':_discarded,
       'writeActive':_activeWrite != null,
       'fullWritePending':_pendingFull || _activeFull || (_tip == null && _hasWrites),
       'writesCoalesced':_coalesced,
@@ -145,7 +149,7 @@ class _DeltaStore {
       'feedback ${_perf.percent}%, '
       'depth limit ${policy.depth}, size limit ${policy.bytes} bytes from ${policy.minDepth} segments, '
       'auto compactions $_compactions (last: $_lastReason)'
-      ', background ${this._backgroundState}'
+      ', background $_backgroundState'
       '${_hasWrites ? ", write pending" : ""}'
       '${_writeFailed ? ", deferred write failed" : ""}'
       '${_deferred ? ", compaction pending" : ""}'
@@ -171,7 +175,7 @@ class _DeltaStore {
 
   void reset() {
     _clearPendingWrite();
-    this._cancelQueued();
+    _cancelQueued();
     _live = {};
     _tip = null;
     _schema = null;
@@ -184,7 +188,9 @@ class _DeltaStore {
   // Read newest first. Even a tombstone masks every earlier value of its key.
   _RpcMap read() {
     if (FileSystemEntity.typeSync(directory.path,followLinks:false) ==
-        FileSystemEntityType.link) throw const FormatException();
+        FileSystemEntityType.link) {
+      throw const FormatException();
+    }
     // A concurrent compaction can retire the chain between reading the
     // pointer and opening a segment. Retry against the published pointer.
     try {
@@ -248,11 +254,11 @@ class _DeltaStore {
     activity = shared;
     if (_tip == null || _closed) return;
     if (_reason(depth,_deltaBytes) != null) {
-      this._schedule();
+      _schedule();
     } else {
-      this._scheduleCleanup(_live);
+      _scheduleCleanup(_live);
     }
-    unawaited(this._saveProfile());
+    unawaited(_saveProfile());
   }
 
   // Values are immutable once published by a parser or provider.
@@ -283,7 +289,9 @@ class _DeltaStore {
     final write = _pendingWrite;
     if (_activeWrite != null || write == null || _maintenanceLock != null || _retryConflict) return;
     if (!closing && (_retryTimer != null ||
-        (_writeFailed && _retryCount >= _retryDelaysMs.length))) return;
+        (_writeFailed && _retryCount >= _retryDelaysMs.length))) {
+      return;
+    }
     if (_writeFailed) {
       _retryAttempts++;
       _retryCount++;
@@ -401,7 +409,7 @@ class _DeltaStore {
       throw StateError('Cache advanced during write');
     }
     _adopt(job,result,sections);
-    if (_perf.pending >= 8 || job.tip == null) await this._saveProfile();
+    if (_perf.pending >= 8 || job.tip == null) await _saveProfile();
   }
 
   void _adopt(_SegmentJob job, _SegmentResult result, _Rows sections) {
@@ -415,18 +423,18 @@ class _DeltaStore {
       final full = job.tip == null;
       _perf.record(full ? 'full' : 'delta',result.micros);
       if (full) {
-        this._cancelQueued();
+        _cancelQueued();
         depth = 1;
         _baseBytes = result.length;
         _deltaBytes = 0;
         _deferred = false;
         _live = {id};
-        if (!_closed) this._scheduleCleanup(_live);
+        if (!_closed) _scheduleCleanup(_live);
       } else {
         _live.add(id);
         depth++;
         _deltaBytes += result.length;
-        if (_reason(depth,_deltaBytes) != null) this._schedule();
+        if (_reason(depth,_deltaBytes) != null) _schedule();
       }
     }
     for (final section in sections.entries) {

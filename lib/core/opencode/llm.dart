@@ -27,8 +27,7 @@ class LlmException implements Exception {
   final bool retryable;
   final bool isTimeout;
 
-  /// Context-window overflow; opencode compacts here, this port fails the
-  /// step with a clear message instead.
+  /// The runner may retry once with less history before any output streams.
   final bool isContextOverflow;
 
   /// Provider-requested delay (Retry-After), bounded by the retry policy.

@@ -1,10 +1,11 @@
 import 'dart:io';
 
 import 'config.dart';
+import 'file_review.dart';
 import 'mcp.dart';
 import 'runner.dart';
 import 'session.dart';
-import 'tools.dart' show closeCodeGraph, defaultTools, ReadWindow, ToolContext;
+import 'tools.dart' show RemoteCommand, closeCodeGraph, defaultTools, ReadWindow, ToolContext;
 
 export 'runner.dart' show AgentMode;
 
@@ -125,20 +126,51 @@ class OpencodeEngine {
   Future<String> createSession({String? title}) async =>
       (await _store.create(title: title ?? 'Tamtoot session')).id;
 
+  List<AgentCheckpoint> checkpoints(String id) => _store.fileReview.checkpoints(id);
+
+  Map<String,AgentFileChange> previewCheckpoint(String id, AgentCheckpoint point) =>
+      _store.fileReview.previewStep(id,point);
+
+  void restoreCheckpoint(String id, AgentCheckpoint point) {
+    if (!identical(_instances[projectRoot],this) || _starting.isNotEmpty || _active.keys.any(isSessionBusy)) {
+      throw StateError('Wait for the agent to finish.');
+    }
+    _store.fileReview.restoreStep(id,point);
+    _store.notifySession(id);
+  }
+
+  int pendingCount(String id) => _store.fileReview.count(id);
+  bool get durableReview => _store.fileReview.durable;
+  bool partialReview(String id) => _store.fileReview.partial(id);
+  Future<void> saveReview() => _store.fileReview.flush();
+
+  int omittedFiles(String id) => _store.fileReview.omitted(id);
+
+  Map<String, AgentFileChange> pendingFiles(String id) => _store.fileReview.pending(id);
+
+  bool decideFile(String id, AgentFileChange change, {required bool reject}) {
+    if (!identical(_instances[projectRoot], this) ||
+        _starting.isNotEmpty || _active.keys.any(isSessionBusy)) {
+      throw StateError('Wait for the agent to finish and reopen the review.');
+    }
+    return _store.fileReview.decide(id, change, reject: reject);
+  }
+
   Future<void> deleteSession(String id) async {
     await abort(id);
     _active.remove(id);
     await _store.delete(id);
   }
 
-  Future<List<Map<String, dynamic>>> messages(String sessionId) async {
+  Stream<String> changes(String id) => _store.events.where((event) => event == id);
+
+  Future<List<Map<String, dynamic>>> messages(String sessionId, {int from = 0}) async {
     final session = await _store.get(sessionId);
     if (session == null) return const [];
-    return [for (final message in session.messages) message.toJson()];
+    return [for (final message in session.messages.skip(from)) message.toJson()];
   }
 
-  /// Fire-and-forget prompt; progress is observed by polling [messages] and
-  /// [sessionStatus], exactly like opencode's `/session/:id/prompt_async`.
+  /// Start a turn. Subscribers receive progress through [changes].
   Future<void> promptAsync(
     String sessionId,
     String text, {
@@ -146,30 +178,40 @@ class OpencodeEngine {
     String? modelId,
     String? agent,
     AgentMode mode = AgentMode.agent,
+    RemoteCommand? remote,
   }) async {
     if (_starting.containsKey(sessionId) || _active[sessionId]?.isBusy(sessionId) == true) {
       throw const OpencodeException('The agent is already working on this session.');
     }
     final token = Object();
     _starting[sessionId] = token;
+    _store.notifySession(sessionId);
     try {
       final session = await _store.get(sessionId);
       if (session == null) throw OpencodeException('Session not found: $sessionId');
       final runner = await _resolveRunner();
       if (_starting[sessionId] != token) return;
       _active[sessionId] = runner;
-      await runner.prompt(session, text, mode: mode);
+      await runner.prompt(session, text, mode: mode, remote: remote);
     } on Exception catch (e) {
       throw OpencodeException('$e');
     } finally {
       if (_starting[sessionId] == token) _starting.remove(sessionId);
+      _store.notifySession(sessionId);
     }
   }
 
   Future<void> abort(String sessionId) async {
     _starting.remove(sessionId);
     await _active[sessionId]?.stop(sessionId);
+    _store.notifySession(sessionId);
   }
+
+  // Avoid enumerating all conversations just to update one visible panel.
+  bool isSessionBusy(String id) =>
+      _starting.containsKey(id) || _active[id]?.isBusy(id) == true;
+
+  int sessionRevision(String id) => _store.revision(id);
 
   /// Map of session id → status (`idle` | `busy`), the port of
   /// `GET /session/status`.
@@ -177,10 +219,7 @@ class OpencodeEngine {
     final result = <String, dynamic>{};
     for (final session in await _store.list()) {
       result[session.id] = {
-        'type': _starting.containsKey(session.id) ||
-                _active[session.id]?.isBusy(session.id) == true
-            ? 'busy'
-            : 'idle',
+        'type': isSessionBusy(session.id) ? 'busy' : 'idle',
       };
     }
     return result;

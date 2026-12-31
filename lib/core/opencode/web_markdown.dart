@@ -50,7 +50,9 @@ class WebMarkdown {
     if (ref == null) return label;
     final url = base.resolveUri(ref);
     if (!['https','http'].contains(url.scheme) || url.host.isEmpty ||
-        url.userInfo.isNotEmpty) return label;
+        url.userInfo.isNotEmpty) {
+      return label;
+    }
     final target = url.toString().replaceAll('(','%28').replaceAll(')','%29');
     if (label.trim().isEmpty || label == target) return '<$target>';
     return '[${label.trim().replaceAll("]",r"\]")}]($target)';

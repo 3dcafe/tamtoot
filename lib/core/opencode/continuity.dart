@@ -134,10 +134,15 @@ Tool _projectDiff() => Tool(
   },
 );
 
+Future<String> Function(String html, int width)? androidPageCheck;
+
 Tool _checkUi() => Tool(
   name: 'check_ui',
-  description:
-      'Smoke-test a local static HTML page in desktop Chrome. Check selectors, JS errors and overflow. Only sibling CSS and JS files are staged. No remote resources.',
+  description: _hostAndroid && androidPageCheck != null
+      ? 'Test local HTML, CSS and JavaScript offline in Android WebView. Check selectors, JS errors and horizontal overflow.'
+      : _hostAndroid || _hostIOS
+      ? 'Static HTML only. Check selectors and local CSS/JS references. Cannot run JS or measure layout.'
+      : 'Smoke-test a local static HTML page in desktop Chrome. Check selectors, JS errors and overflow. Only sibling CSS and JS files are staged. No remote resources.',
   parameters: _object({
     'path': {'type': 'string'},
     'selectors': {
@@ -172,12 +177,20 @@ Tool _checkUi() => Tool(
       doc
           .querySelectorAll('base, iframe, object, embed, meta[http-equiv]')
           .forEach((e) => e.remove());
-      for (final el
-          in doc
-              .querySelectorAll('script[src],link[rel=stylesheet]')
-              .take(24)) {
+      final webView = _hostAndroid ? androidPageCheck : null;
+      final mobile = mobileAgentHost && webView == null;
+      var totalBytes = await page.length();
+      final assets = doc.querySelectorAll('script[src],link[rel=stylesheet]');
+      if (assets.length > 24) {
+        throw const ToolFailure('Too many linked assets to verify (max 24).');
+      }
+      for (final el in assets) {
+        c.checkActive();
         final name = el.attributes['src'] ?? el.attributes['href'] ?? '';
-        if (!RegExp(r'^(?:\./)?[\w.-]+\.(?:css|js)$').hasMatch(name)) {
+        final local = mobileAgentHost
+            ? RegExp(r'^(?:\./)?(?:[\w-]+/)*[\w.-]+\.(?:css|js)$')
+            : RegExp(r'^(?:\./)?[\w.-]+\.(?:css|js)$');
+        if (!local.hasMatch(name)) {
           throw ToolFailure('Unsupported asset: $name');
         }
         final src = File('${page.parent.path}/$name');
@@ -185,10 +198,32 @@ Tool _checkUi() => Tool(
         if (await src.length() > 524288) {
           throw ToolFailure('Asset too large: $name');
         }
+        totalBytes += await src.length();
+        if (totalBytes > 2097152) {
+          throw const ToolFailure('Combined assets exceed 2 MiB.');
+        }
+        if (mobile) continue;
         final js = el.localName == 'script';
         final mime = js ? 'text/javascript' : 'text/css';
         el.attributes[js ? 'src' : 'href'] =
             'data:$mime;base64,${base64Encode(await src.readAsBytes())}';
+      }
+      if (mobile) {
+        final missing = <String>[];
+        for (final selector in selectors.cast<String>()) {
+          c.checkActive();
+          try {
+            if (doc.querySelector(selector) == null) missing.add(selector);
+          } on FormatException {
+            throw ToolFailure('Invalid CSS selector: $selector');
+          }
+        }
+        return ToolResult(
+          '${missing.isEmpty ? "PASS" : "FAIL"} static HTML only. '
+          '${assets.length} asset references checked. Missing: ${jsonEncode(missing)}. '
+          'JavaScript and layout were not tested.',
+          metadata: {'staticOnly': true, 'missing': missing},
+        );
       }
       final query = jsonEncode(selectors).replaceAll('<', r'\u003c');
       final script = dom.Element.tag('script')
@@ -213,22 +248,35 @@ addEventListener('load',()=>{
       final wrapper = await File('${dir.path}/test.html').writeAsString(
         '''<!doctype html><title>pending</title><script>onmessage=e=>document.title=JSON.stringify(e.data)</script><iframe sandbox="allow-scripts" width="$width" height="900" srcdoc="$frame"></iframe>''',
       );
+      if (webView != null) {
+        c.checkActive();
+        final title = await webView(await wrapper.readAsString(), width);
+        c.checkActive();
+        return _browserReport(title, android: true);
+      }
       final chrome = Platform.isMacOS
           ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
           : Platform.isWindows
           ? r'C:\Program Files\Google\Chrome\Application\chrome.exe'
           : 'google-chrome';
       c.checkActive();
-      final process = await Process.start(chrome, [
-        '--headless',
-        '--disable-background-networking',
-        '--disable-extensions',
-        '--no-first-run',
-        '--host-resolver-rules=MAP * ~NOTFOUND',
-        '--user-data-dir=${dir.path}/profile',
-        '--dump-dom',
-        wrapper.uri.toString(),
-      ]);
+      // A translated parent can otherwise start universal Chrome under Rosetta.
+      final process = await Process.start(
+        Platform.isMacOS ? '/usr/bin/arch' : chrome,
+        [
+          if (Platform.isMacOS) ...['-arm64', '-x86_64', chrome],
+          '--headless',
+          if (Platform.isMacOS) '--disable-gpu',
+          '--virtual-time-budget=1000',
+          '--disable-background-networking',
+          '--disable-extensions',
+          '--no-first-run',
+          '--host-resolver-rules=MAP * ~NOTFOUND',
+          '--user-data-dir=${dir.path}/profile',
+          '--dump-dom',
+          wrapper.uri.toString(),
+        ],
+      );
       c.onProcess?.call(process);
       if (c.isCancelled?.call() == true) process.kill();
       await process.stdin.close();
@@ -246,17 +294,7 @@ addEventListener('load',()=>{
       if (title == null || title == 'pending') {
         throw const ToolFailure('Browser returned no result.');
       }
-      final result = jsonDecode(title);
-      if (result is! Map ||
-          result['missing'] is! List ||
-          result['errors'] is! List) {
-        throw const ToolFailure('Invalid browser result.');
-      }
-      final ok =
-          result['missing'].isEmpty &&
-          result['errors'].isEmpty &&
-          result['overflow'] == false;
-      return ToolResult('${ok ? "PASS" : "FAIL"} $title');
+      return _browserReport(title);
     } on FormatException {
       throw const ToolFailure('Malformed page or browser result.');
     } on ProcessException {
@@ -266,3 +304,19 @@ addEventListener('load',()=>{
     }
   },
 );
+
+ToolResult _browserReport(String title, {bool android = false}) {
+  final result = jsonDecode(title);
+  if (result is! Map ||
+      result['missing'] is! List ||
+      result['errors'] is! List) {
+    throw const ToolFailure('Invalid browser result.');
+  }
+  final ok =
+      result['missing'].isEmpty &&
+      result['errors'].isEmpty &&
+      result['overflow'] == false;
+  return ToolResult(
+    '${ok ? "PASS" : "FAIL"} ${android ? "Android WebView " : ""}$title',
+  );
+}

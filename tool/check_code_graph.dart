@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import '../lib/core/opencode/tools.dart';
+import 'package:tamtoot/core/opencode/tools.dart';
 
 void check(bool value, String message) {
   if (!value) throw StateError(message);

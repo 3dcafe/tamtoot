@@ -1,7 +1,6 @@
 // Live Android-host diagnostic: empty project → JS game → edit → C# MVVM → edit.
 // Pretends the agent is running on Android: no desktop SDK commands.
 // dart run tool/agent_android_diagnostic.dart OLLAMA_URL MODEL
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:tamtoot/core/opencode/config.dart';

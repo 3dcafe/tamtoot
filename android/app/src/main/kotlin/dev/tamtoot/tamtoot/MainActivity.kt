@@ -12,6 +12,14 @@ import io.flutter.plugin.common.MethodChannel
 
 /** SAF export adapter. No broad storage permission is requested. */
 class MainActivity : FlutterActivity() {
+    private var agentWebCheck: AgentWebCheck? = null
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        agentWebCheck?.dispose()
+        agentWebCheck = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     private var sftpFiles: SftpFiles? = null
     private var pending: MethodChannel.Result? = null
     private var pendingText: String? = null
@@ -21,6 +29,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        agentWebCheck = AgentWebCheck(this, flutterEngine.dartExecutor.binaryMessenger)
         SshSecrets(this, flutterEngine.dartExecutor.binaryMessenger)
         sftpFiles = SftpFiles(this, flutterEngine.dartExecutor.binaryMessenger)
         flutterEngine.platformViewsController.registry.registerViewFactory(
@@ -33,6 +42,7 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.tamtoot/documents")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "reviewStorage" -> result.success(noBackupFilesDir.absolutePath)
                     "openUrl" -> {
                         val url = call.argument<String>("url")
                         if (url == null) {

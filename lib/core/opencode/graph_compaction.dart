@@ -13,7 +13,9 @@ Future<_PreparedBase?> _prepareBase(String path, String tip, String stage,
     String reason) => Isolate.run(() {
   final store = _DeltaStore(File(path),_ProjectActivity());
   if (FileSystemEntity.typeSync(store.directory.path,followLinks:false) !=
-      FileSystemEntityType.directory) return null;
+      FileSystemEntityType.directory) {
+    return null;
+  }
   final raw = store.head.readAsBytesSync();
   final pointer = store._decode(raw);
   if (pointer['layout'] != 'segments-1' || pointer['tip'] != tip) return null;
@@ -105,7 +107,9 @@ extension _BackgroundCompaction on _DeltaStore {
       }
       _running = false;
       if (!_closed && (published || tip != _tip || epoch != _epoch) &&
-          _reason(depth,_deltaBytes) != null) _schedule();
+          _reason(depth,_deltaBytes) != null) {
+        _schedule();
+      }
     }
   }
 
@@ -138,7 +142,9 @@ extension _BackgroundCompaction on _DeltaStore {
       String tip, int epoch) => _withWriter(() async {
     final raw = await head.readAsBytes();
     if (_closed || epoch != _epoch || _tip != tip ||
-        sha256.convert(raw).toString() != base.sourceHash) return false;
+        sha256.convert(raw).toString() != base.sourceHash) {
+      return false;
+    }
     await File('$stage.base').rename(_part(base.id).path);
     await File('$stage.head').rename(head.path);
     _tip = base.id;
@@ -202,7 +208,9 @@ extension _BackgroundCompaction on _DeltaStore {
     final pending = _perf.pending;
     try {
       if (await FileSystemEntity.type(profile.path,followLinks:false) ==
-          FileSystemEntityType.link) return;
+          FileSystemEntityType.link) {
+        return;
+      }
       await tmp.writeAsBytes(_perf.encode(),flush:true);
       if (_closed || _perf.pending != pending) return;
       await tmp.rename(profile.path);

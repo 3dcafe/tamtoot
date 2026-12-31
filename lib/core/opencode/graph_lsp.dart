@@ -131,13 +131,13 @@ class _LspGraph {
       final enabled = options is _RpcMap && options['disabled'] != true && files.isNotEmpty;
       final old = sessions[server];
       if (old != null && (!enabled || old.dead || old.failure != null ||
-          _serverIdentity(options as _RpcMap) != old.identity)) {
+          _serverIdentity(options) != old.identity)) {
         sessions.remove(server);
         await old.stop();
       }
       if (!enabled) continue;
       final session = sessions.putIfAbsent(server,
-          () => _LspSession(this,server,index.root,options as _RpcMap,index.cache));
+          () => _LspSession(this,server,index.root,options,index.cache));
       updates.add(session.update(files,libs,{
         for (final e in manifests.entries)
           if ((server == 'typescript') == _isScriptManifest(e.key)) e.key:e.value,
@@ -507,7 +507,9 @@ class _LspResult {
     if (exact != null) return libs.key(unit.path,exact);
     final end = range['end'];
     if (end is! Map || line is! int || column is! int || end['character'] is! int ||
-        end['line'] != line) return null;
+        end['line'] != line) {
+      return null;
+    }
     final candidates = unit.declarations.entries.where((e) {
       if (!e.key.startsWith('$line:')) return false;
       final col = int.parse(e.key.split(':').last);

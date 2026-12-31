@@ -14,20 +14,26 @@ bool _validRepoPath(String path) => path.length <= 2048 &&
 _RepoLink? _repoLink(String raw) {
   final uri = Uri.tryParse(raw);
   if (uri == null || uri.scheme != 'https' || uri.port != 443 ||
-      uri.userInfo.isNotEmpty || !['github.com','www.github.com'].contains(uri.host)) return null;
+      uri.userInfo.isNotEmpty || !['github.com','www.github.com'].contains(uri.host)) {
+    return null;
+  }
   final parts = uri.pathSegments.toList();
   if (parts.isNotEmpty && parts.last.isEmpty) parts.removeLast();
   if (parts.length < 2 || parts.length == 3) return null;
   final owner = parts[0];
   final repo = parts[1].replaceFirst(RegExp(r'\.git$'),'');
   if (!RegExp(r'^[\w-]+$').hasMatch(owner) ||
-      !RegExp(r'^[\w.-]+$').hasMatch(repo) || !_validRepoPath(repo)) return null;
+      !RegExp(r'^[\w.-]+$').hasMatch(repo) || !_validRepoPath(repo)) {
+    return null;
+  }
   final file = parts.length > 2 && parts[2] == 'blob';
   if (parts.length > 2 && parts[2] != 'tree' && !file) return null;
   final ref = parts.length > 2 ? parts[3] : '';
   final path = parts.skip(4).join('/');
   if ((parts.length > 2 && !_validRepoPath(ref)) || (file && path.isEmpty) ||
-      (path.isNotEmpty && !_validRepoPath(path))) return null;
+      (path.isNotEmpty && !_validRepoPath(path))) {
+    return null;
+  }
   return (name:'$owner/$repo',ref:ref,path:path,file:file);
 }
 
@@ -272,7 +278,9 @@ class GitHubResources {
     for (final e in entries) {
       final full = '$prefix${e.path}';
       if (op == 'search' && (!['100644','100755'].contains(e.mode) ||
-          !terms.every(full.toLowerCase().contains))) continue;
+          !terms.every(full.toLowerCase().contains))) {
+        continue;
+      }
       if (hits++ < offset) continue;
       final row = switch (e.mode) {
         '040000' => '$full/',

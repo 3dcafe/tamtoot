@@ -98,7 +98,11 @@ Future<_GitSource> _parseGitSource(String path,String sha,String text,String? fi
         } on FileSystemException {
           // Read-only storage must not block a live repository query.
         } finally {
-          try { staging?.deleteSync(recursive:true); } on FileSystemException {}
+          try {
+            staging?.deleteSync(recursive: true);
+          } on FileSystemException {
+            // A cache cleanup failure must not discard the query result.
+          }
         }
       }
       return (unit:unit,lines:text.split('\n'),bytes:utf8.encode(text).length);
@@ -221,7 +225,9 @@ Set<String> _gitTerms(String query) {
   for (final group in concepts) {
     final aliases = group.split(' ');
     if (words.any((w) => aliases.any((a) => w == a ||
-        (a.codeUnitAt(0) > 127 && w.startsWith(a))))) expanded.addAll(aliases);
+        (a.codeUnitAt(0) > 127 && w.startsWith(a))))) {
+      expanded.addAll(aliases);
+    }
   }
   return expanded;
 }
@@ -287,7 +293,7 @@ String _rankGitCode(String name,String commit,Map<String,_GitSource> files,
     final line = files[h.path]!.lines[h.line-1].trim();
     final encoded = h.path.split('/').map(Uri.encodeComponent).join('/');
     final row = 'https://github.com/$name/blob/$commit/$encoded#L${h.line} '
-        '[${h.reason}]\n${h.line}: ${line.length > 320 ? line.substring(0,320) + "…" : line}\n';
+        '[${h.reason}]\n${h.line}: ${line.length > 320 ? "${line.substring(0,320)}…" : line}\n';
     if (out.length+row.length > 9000 || shown >= 12) break;
     out.write(row);
     shown++;

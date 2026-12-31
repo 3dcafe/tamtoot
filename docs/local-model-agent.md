@@ -55,3 +55,25 @@ Model-generated source can still be incorrect even when its JSON is valid. Use
 verification could not complete because the LAN Ollama endpoint stopped accepting
 connections; mocked regression coverage does not establish that a particular
 model always completes a coding task.
+
+## Android agent workflow
+
+### Run a command on a remote checkout
+
+Save an SSH profile in the IDE. In **Agent** mode, open **+ → Remote command · SSH** or start the message with `/ssh `. For example, send `/ssh Run flutter test in /srv/demo`. The prefix enables only the remote tool for this turn. Review the proposed command, choose a profile, verify the host key and sign in. Select **Run command**. Inspect the result before choosing **Share output with agent**. Closing the dialog keeps the output out of the model conversation.
+
+Use a checkout you have already synchronized. A remote command starts in its own shell, so include the working directory in each request. The IDE does not upload project files automatically. Local checkpoints cannot undo a remote command. Stopping a local SSH connection may leave detached processes running remotely.
+
+### Check a local page
+
+Ask the agent to use `check_ui` on `index.html` at width 360 and check a selector such as `#save`. The Android WebView loads a sandboxed page with staged CSS and JavaScript. The check reports missing elements, script errors and horizontal overflow at load. Network requests, device file access and native scripting bridges are unavailable. Use relative CSS and JS references inside the page directory. The limits are 24 assets, 512 KiB per file and 2 MiB combined. A static-only result does not verify JavaScript or layout.
+
+### Keep short requests small
+
+On mobile or with a configured context of up to 16,384 tokens, short tasks use a reduced set of tool definitions. Core file operations remain available. Name the task explicitly, for example “Review the diff” or “Check index.html”. A continuation or a failed tool lookup can bring back the wider set.
+
+### Undo agent steps
+
+Use **Restore checkpoint** beside the file review controls. Choose the step to undo, review the affected files, then select **Restore**. This rewinds that step and later tracked edits in the same conversation. One tracked local shell command groups its changed files. Save open edits first. A conflict detected during preflight blocks the restore.
+
+The project retains up to 40 recent steps within a separate 6 MiB history budget. The history uses the private review journal when available. Accepting or rejecting a file removes its older checkpoints. Empty directories, ignored files and untracked shell changes are outside the history. Keep a separate backup for larger changes.

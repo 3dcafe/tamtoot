@@ -26,7 +26,9 @@ String? _projectPackage(String root) {
   try {
     final manifest = File('$root/pubspec.yaml');
     if (FileSystemEntity.typeSync(manifest.path, followLinks: false) != FileSystemEntityType.file ||
-        manifest.lengthSync() > 1024 * 1024) return null;
+        manifest.lengthSync() > 1024 * 1024) {
+      return null;
+    }
     return RegExp(r'''^name:\s*['"]?([\w]+)''', multiLine: true)
         .firstMatch(manifest.readAsStringSync())?.group(1);
   } on FileSystemException {
@@ -77,7 +79,7 @@ class _Libraries {
     final prefix = parts.length == 1 ? null : parts.first;
     final candidates = definitions[name];
     if (!file.endsWith('.dart')) {
-      return this._moduleLookup(file, prefix, name);
+      return _moduleLookup(file, prefix, name);
     }
     if (candidates == null) return null;
     final library = parent[file] ?? file;
@@ -93,7 +95,9 @@ class _Libraries {
       final todo = <String>[];
       for (final (directive, target) in links[library] ?? const <(_Directive,String)>[]) {
         if (directive.kind == 'import' && directive.prefix == prefix &&
-            directive.allows(name)) todo.add(target);
+            directive.allows(name)) {
+          todo.add(target);
+        }
       }
       final seen = <String>{};
       while (todo.isNotEmpty) {

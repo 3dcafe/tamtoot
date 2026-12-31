@@ -118,7 +118,13 @@ Future<void> showFileGitMenu(
 }
 
 class GitDiffDialog extends StatefulWidget {
-  const GitDiffDialog({super.key, required this.session, required this.uri});
+  const GitDiffDialog({
+    super.key,
+    required this.session,
+    required this.uri,
+    this.previewDisk = false,
+  });
+  final bool previewDisk;
   final IdeSession session;
   final Uri uri;
   @override
@@ -148,15 +154,16 @@ class _GitDiffDialogState extends State<GitDiffDialog> {
       final value = await widget.session.reviewFile(widget.uri);
       if (!mounted) return;
       review = value;
+      final unsaved = widget.previewDisk ? null : value.unsavedText;
       if ((value.snapshot.original?.length ?? 0) +
               (value.snapshot.working?.length ?? 0) +
-              (value.unsavedText?.length ?? 0) >
+              (unsaved?.length ?? 0) >
           2 * 1024 * 1024) {
         note = 'File is too large for inline comparison (2 MiB limit).';
       } else {
         try {
           final before = gitText(value.snapshot.original),
-              after = value.unsavedText ?? gitText(value.snapshot.working);
+              after = unsaved ?? gitText(value.snapshot.working);
           diff = compareText(before, after);
           if (diff!.added == 0 && diff!.removed == 0) {
             note = before == after
@@ -208,12 +215,14 @@ class _GitDiffDialogState extends State<GitDiffDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                'HEAD → ${value?.unsavedText != null ? "Editor (unsaved)" : "Working copy"}',
+                'HEAD → ${!widget.previewDisk && value?.unsavedText != null ? "Editor (unsaved)" : "Working copy"}',
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
+              if (widget.previewDisk && value?.unsavedText != null)
+                const Text('Unsaved editor changes are excluded.'),
               if (value != null)
                 Text(
-                  '${value.snapshot.original == null ? "New file · " : ""}${value.snapshot.working == null && value.unsavedText == null ? "Deleted file · " : ""}+${diff?.added ?? 0} / −${diff?.removed ?? 0}',
+                  '${value.snapshot.original == null ? "New file · " : ""}${value.snapshot.working == null && (widget.previewDisk || value.unsavedText == null) ? "Deleted file · " : ""}+${diff?.added ?? 0} / −${diff?.removed ?? 0}',
                 ),
               if (busy && review == null) const LinearProgressIndicator(),
               if (error != null)
@@ -306,12 +315,13 @@ class _GitDiffDialogState extends State<GitDiffDialog> {
             onPressed: busy ? null : _load,
             child: const Text('Refresh'),
           ),
-          TextButton(
-            onPressed: busy || review == null || widget.session.gitBusy
-                ? null
-                : _discard,
-            child: const Text('Discard changes…'),
-          ),
+          if (!widget.previewDisk)
+            TextButton(
+              onPressed: busy || review == null || widget.session.gitBusy
+                  ? null
+                  : _discard,
+              child: const Text('Discard changes…'),
+            ),
           TextButton(
             onPressed: busy ? null : () => Navigator.pop(context),
             child: const Text('Close'),

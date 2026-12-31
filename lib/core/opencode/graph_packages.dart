@@ -57,7 +57,9 @@ Map<String,String> _packageRoots(String root) {
     final config = File('$root/.dart_tool/package_config.json');
     if (FileSystemEntity.typeSync('$root/.dart_tool', followLinks: false) != FileSystemEntityType.directory ||
         FileSystemEntity.typeSync(config.path, followLinks: false) != FileSystemEntityType.file ||
-        config.lengthSync() > 2 * 1024 * 1024) return roots;
+        config.lengthSync() > 2 * 1024 * 1024) {
+      return roots;
+    }
     final data = jsonDecode(config.readAsStringSync());
     if (data is! Map || data['configVersion'] != 2 || data['packages'] is! List) return roots;
     for (final p in data['packages'] as List) {
@@ -109,7 +111,9 @@ extension _ExternalPackages on _ProjectIndex {
         if (d == null) continue;
         final target = _dartTarget(path,d.uri,local);
         if (target == null || !target.startsWith('package:') ||
-            !target.endsWith('.dart') || !attempted.add(target)) continue;
+            !target.endsWith('.dart') || !attempted.add(target)) {
+          continue;
+        }
         final slash = target.indexOf('/');
         final name = target.substring(8,slash);
         final dir = roots[name];
@@ -120,7 +124,9 @@ extension _ExternalPackages on _ProjectIndex {
         try {
           final relative = target.substring(slash+1);
           if (relative.split('/').any((s) => s.startsWith('.') || s.endsWith(' ') ||
-              s.endsWith('.') || s.contains(':'))) continue;
+              s.endsWith('.') || s.contains(':'))) {
+            continue;
+          }
           final file = File('$dir/$relative');
           final real = file.resolveSymbolicLinksSync();
           if (!_inside(real,dir)) continue;

@@ -17,7 +17,9 @@ class RenameFile {
 
   bool _matches(RenameSource? current) {
     if (current == null || current.digest != _source.digest ||
-        current.sites.length != count) return false;
+        current.sites.length != count) {
+      return false;
+    }
     for (var i = 0; i < count; i++) {
       if (current.sites[i] != _source.sites[i]) return false;
     }
@@ -169,7 +171,11 @@ class RenamePlan {
       rethrow;
     } finally {
       for (final dir in temps) {
-        try { await dir.delete(recursive:true); } on FileSystemException {}
+        try {
+          await dir.delete(recursive: true);
+        } on FileSystemException {
+          // Cleanup must not hide a rename or rollback failure.
+        }
       }
     }
     for (final f in files) {

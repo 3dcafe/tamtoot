@@ -36,14 +36,18 @@ _SegmentResult _writeSegment(_SegmentJob job, {String? missingTip}) {
       final value = job.encode(section.key,item);
       final old = job.before[section.key]?[e.key];
       if (old != null &&
-          jsonEncode(job.encode(section.key,old)) == jsonEncode(value)) continue;
+          jsonEncode(job.encode(section.key,old)) == jsonEncode(value)) {
+        continue;
+      }
       delta[e.key] = value;
       count++;
     }
   }
   final tip = job.tip;
   if (tip != null && count + removed == 0 &&
-      jsonEncode(job.metadata) == job.schema) return skipped();
+      jsonEncode(job.metadata) == job.schema) {
+    return skipped();
+  }
   final packed = gzip.encode(utf8.encode(jsonEncode({
     'parent':tip,'changes':changes,
   })));
@@ -56,7 +60,9 @@ _SegmentResult _writeSegment(_SegmentJob job, {String? missingTip}) {
   final store = _DeltaStore(File(job.path),_ProjectActivity());
   store.directory.createSync(recursive:true);
   if (FileSystemEntity.typeSync(store.directory.path,followLinks:false) !=
-      FileSystemEntityType.directory) throw const FormatException();
+      FileSystemEntityType.directory) {
+    throw const FormatException();
+  }
   final lock = store._lockFile.openSync(mode:FileMode.append);
   try {
     lock.lockSync(FileLock.exclusive);

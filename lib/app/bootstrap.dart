@@ -1,8 +1,9 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:path_provider/path_provider.dart';
-import '../core/opencode/tools.dart' show configureGraphStorage;
+import '../core/opencode/tools.dart' show configureGraphStorage, androidPageCheck;
 import '../core/opencode/config.dart';
+import '../core/opencode/file_review.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/themes/ide_theme.dart';
 import '../languages/language_registry.dart';
@@ -13,8 +14,24 @@ import '../workspace/documents/document_service.dart';
 import 'ide_session.dart';
 
 Future<IdeSession> bootstrap() async {
+  if (!kIsWeb) {
+    try {
+      AgentFileReview.storagePath = defaultTargetPlatform == TargetPlatform.android
+          ? await const MethodChannel('dev.tamtoot/documents').invokeMethod<String>('reviewStorage')
+          : (await getApplicationSupportDirectory()).path;
+    } catch (_) {
+      // The review UI reports memory-only storage when unavailable.
+      AgentFileReview.storagePath = null;
+    }
+  }
   if (!kIsWeb && const {TargetPlatform.android,TargetPlatform.iOS}.contains(defaultTargetPlatform)) {
     if (defaultTargetPlatform == TargetPlatform.android) {
+      androidPageCheck = (html, width) async {
+        const channel = MethodChannel('dev.tamtoot/agent_web');
+        final data = await channel.invokeMethod<String>('check', {'html': html, 'width': width});
+        if (data == null) throw StateError('Android WebView returned no result');
+        return data;
+      };
       OpencodeConfig.settingsDirectory = getApplicationSupportDirectory;
     }
     try {

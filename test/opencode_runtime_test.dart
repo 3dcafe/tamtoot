@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tamtoot/features/agent_entry.dart';
+import 'package:tamtoot/features/agent_timeline.dart';
 import 'package:tamtoot/core/opencode/config.dart';
 import 'package:tamtoot/core/opencode/llm.dart';
 import 'package:tamtoot/core/opencode/message.dart';
@@ -114,6 +116,184 @@ void main() {
       }
     }).timeout(const Duration(seconds: 5));
   }
+
+  List<LlmEvent> invoke(int n, String name, Map<String, dynamic> args) => [
+    LlmToolCallEvent(LlmToolCall(id: 'call-$n', name: name, arguments: args)),
+    LlmFinish('tool-calls'),
+  ];
+
+  Future<void> scripted(ScriptClient client, String task) => run(
+    SessionRunner(
+      root: root.path,
+      store: store,
+      config: config,
+      client: client,
+    ),
+    task,
+  );
+
+  test(
+    'an alternating inspection cycle changes strategy and makes progress',
+    () async {
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final n = client.requests.length;
+        if (n <= 4) {
+          return invoke(n, 'glob', {'pattern': n.isOdd ? '*.txt' : '*.js'});
+        }
+        if (n == 5) {
+          return invoke(n, 'write', {'path': 'demo.js', 'content': 'ok'});
+        }
+        return [LlmTextDelta('done'), LlmFinish('stop')];
+      });
+      await scripted(client, 'Implement a demo');
+      expect(
+        client.requests[4].messages.last.text,
+        contains('inspection cycle'),
+      );
+      expect(await File('${root.path}/demo.js').readAsString(), 'ok');
+    },
+  );
+
+  test('resume restores plan from disk but new tasks omit it', () async {
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final n = client.requests.length;
+      if (n == 1) {
+        return invoke(n, 'update_plan', {
+          'plan': [
+            {'step': 'first unique step', 'status': 'completed'},
+            {'step': 'next unique step', 'status': 'pending'},
+          ],
+        });
+      }
+      return [LlmTextDelta('ok'), LlmFinish('stop')];
+    });
+    await scripted(client, 'Prepare a report');
+    store = SessionStore(root.path);
+    session = (await store.get(session.id))!;
+    await scripted(client, 'Продолжай');
+    final reminder = client.requests.last.messages.last.text;
+    expect(reminder, contains('Prepare a report'));
+    expect(reminder, contains('[completed] first unique step'));
+    expect(reminder, contains('[pending] next unique step'));
+    await scripted(client, 'Another topic');
+    expect(client.requests.last.messages.last.text, 'Another topic');
+  });
+
+  test('small contexts get smaller complete file pages', () async {
+    await File('${root.path}/large.txt').writeAsString('abcdefghij\n' * 1800);
+    final sizes = <int>[];
+    for (final tokens in [8192, 32768]) {
+      config = OpencodeConfig(
+        selectedModel: 'ollama/test',
+        providers: {
+          'ollama': ProviderConfig(
+            id: 'ollama',
+            type: 'ollama',
+            baseURL: 'http://localhost',
+            contextTokens: tokens,
+          ),
+        },
+      );
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        if (client.requests.length == 1) {
+          return invoke(1, 'read', {'path': 'large.txt'});
+        }
+        return [LlmTextDelta('ok'), LlmFinish('stop')];
+      });
+      await scripted(client, 'Inspect text');
+      final page = client.requests[1].messages.last.text;
+      expect(page, contains('Continue reading with offset'));
+      sizes.add(page.length);
+    }
+    expect(sizes.first, lessThanOrEqualTo(8192));
+    expect(sizes.last, greaterThan(sizes.first));
+  });
+
+  test('syntax diagnostics work offline and clear after repair', () async {
+    final write = defaultTools().singleWhere((t) => t.name == 'write');
+    for (final (path, bad, good) in [
+      ('a.json', '{"a":}', '{"a":1}'),
+      ('a.dart', 'void main( {', 'void main() {}'),
+    ]) {
+      final ctx = ToolContext(root: root.path, sessionId: 's', callId: path);
+      final result = await write.execute({'path': path, 'content': bad}, ctx);
+      expect(result.metadata['sourceErrors'], isTrue);
+      final repaired = await write.execute({
+        'path': path,
+        'content': good,
+      }, await current(path));
+      expect(repaired.metadata['sourceErrors'], isNull);
+      expect(await File('${root.path}/$path').readAsString(), good);
+    }
+  });
+
+  test('a second write cannot hide an unresolved syntax error', () async {
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final n = client.requests.length;
+      if (n == 1) {
+        return invoke(n, 'write', {'path': 'bad.json', 'content': '{'});
+      }
+      if (n == 2) {
+        return invoke(n, 'write', {'path': 'ok.txt', 'content': 'ok'});
+      }
+      if (n == 4) {
+        return invoke(n, 'write', {'path': 'bad.json', 'content': '{}'});
+      }
+      return [LlmTextDelta('done'), LlmFinish('stop')];
+    });
+    await scripted(client, 'Implement the sample');
+    expect(client.requests[3].messages.last.text, contains('bad.json'));
+    expect(await File('${root.path}/bad.json').readAsString(), '{}');
+    expect(session.messages.last.diagnostic, isFalse);
+  });
+
+  test('verification rejects bytes changed before readback', () async {
+    final file = await File('${root.path}/demo.txt').writeAsString('manual');
+    final ctx = ToolContext(root: root.path, sessionId: 's', callId: 'check');
+    await expectLater(
+      ctx.verifyWrite(file, null, utf8.encode('agent')),
+      throwsA(
+        isA<ToolFailure>().having((e) => e.needsFreshRead, 'refresh', isTrue),
+      ),
+    );
+    expect(await file.readAsString(), 'manual');
+  });
+
+  test('chat shows the tool number, failure and cancellation', () {
+    final message = ChatMessage(
+      id: 'a',
+      role: 'assistant',
+      parts: [
+        ToolPart(
+          callId: 'r',
+          tool: 'read',
+          state: ToolState(status: 'completed'),
+        ),
+        ToolPart(
+          callId: 'w',
+          tool: 'write',
+          state: ToolState(
+            status: 'error',
+            input: {'path': 'demo.js'},
+            error: 'failed',
+          ),
+        ),
+      ],
+    );
+    expect(
+      agentActivity([parseAgentEntry(message.toJson(), null)]),
+      '#2 · Failed · write · demo.js',
+    );
+    message.finish = 'aborted';
+    expect(
+      parseAgentEntry(message.toJson(), null).blocks.last.text,
+      contains('Stopped by user'),
+    );
+  });
 
   test(
     'project notes survive reopening and diff starts fresh per turn',
@@ -244,11 +424,12 @@ void main() {
             return call('write', {'path': './app.js', 'content': feature});
           }
           if (turn > 1 && step == 2) {
-            expect(request.messages.last.text, contains('Preserved'));
+            expect(
+              request.messages.reversed.elementAt(1).text,
+              contains('Preserved'),
+            );
             expect(file.readAsStringSync(), expected.join('\n'));
-            return call('read', {'path': 'app.js'});
-          }
-          if (turn > 1 && step == 3) {
+            expect(request.messages.last.toolName, 'read');
             expect(request.messages.last.text, contains(expected.last));
             if (turn.isEven) {
               return call('edit_lines', {
@@ -602,6 +783,154 @@ void main() {
       }
     },
   );
+
+  test(
+    'large reads expose complete editable pages and protect unseen lines',
+    () async {
+      final tools = {for (final t in defaultTools()) t.name: t};
+      final file = File('${root.path}/large.txt');
+      final lines = List.generate(600, (i) => '$i ${'я' * 100}');
+      await file.writeAsString(lines.join('\n'));
+      final page = await tools['read']!.execute({
+        'path': 'large.txt',
+      }, ToolContext(root: root.path, sessionId: 's', callId: 'read'));
+      final window = page.metadata['readWindow'] as ReadWindow;
+      expect(window.end, inInclusiveRange(1, lines.length - 1));
+      expect(page.content.length, lessThanOrEqualTo(24000));
+      expect(page.content, contains(lines[window.end - 1]));
+      expect(page.content, contains('offset: ${window.end + 1}'));
+      final ctx = ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'change',
+        lastRead: window,
+      );
+      await expectLater(
+        tools['write']!.execute({'path': 'large.txt', 'content': 'oops'}, ctx),
+        throwsA(
+          isA<ToolFailure>().having(
+            (e) => e.message,
+            'message',
+            contains('partial read'),
+          ),
+        ),
+      );
+      await tools['edit_lines']!.execute({
+        'path': 'large.txt',
+        'startLine': window.end,
+        'endLine': window.end,
+        'content': 'updated',
+      }, ctx);
+      lines[window.end - 1] = 'updated';
+      expect(await file.readAsLines(), lines);
+    },
+  );
+
+  test('a previously tracked empty file can be filled after reading', () async {
+    final file = await File('${root.path}/empty.txt').create();
+    final write = defaultTools().singleWhere((tool) => tool.name == 'write');
+    await write.execute({
+      'path': 'empty.txt',
+      'content': 'first',
+    }, await current('empty.txt', preserve: true));
+    expect(await file.readAsString(), 'first');
+  });
+
+  test('edit_lines refreshes the requested range beyond line 200', () async {
+    final file = File('${root.path}/notes.txt');
+    final lines = List.generate(510, (i) => 'row ${i + 1}');
+    await file.writeAsString(lines.join('\n'));
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final step = client.requests.length;
+      if (step > 2) return [LlmTextDelta('ok'), LlmFinish('stop')];
+      return [
+        LlmToolCallEvent(
+          LlmToolCall(
+            id: 'range-$step',
+            name: 'edit_lines',
+            arguments: {
+              'path': 'notes.txt',
+              'startLine': 500,
+              'endLine': 500,
+              'content': 'changed',
+            },
+          ),
+        ),
+        LlmFinish('tool-calls'),
+      ];
+    });
+    await run(
+      SessionRunner(
+        root: root.path,
+        store: store,
+        config: config,
+        client: client,
+      ),
+      'Update the notes',
+    );
+    expect(client.requests[1].messages.last.text, contains('row 500'));
+    lines[499] = 'changed';
+    expect(await file.readAsLines(), lines);
+  });
+
+  for (final concurrent in [false, true]) {
+    test(
+      'write refreshes previous work and protects concurrent edits: $concurrent',
+      () async {
+        final file = File('${root.path}/app.js');
+        late ScriptClient client;
+        final results = <String>[];
+        client = ScriptClient((request) {
+          final step = client.requests.length;
+          results.add(request.messages.last.text);
+          if (step == 2 || step >= (concurrent ? 7 : 5)) {
+            return [LlmTextDelta('ok'), LlmFinish('stop')];
+          }
+          final read = concurrent && step == 3;
+          if (concurrent && step == 4) file.writeAsStringSync('manual();');
+          return [
+            LlmToolCallEvent(
+              LlmToolCall(
+                id: 'refresh-$step',
+                name: read ? 'read' : 'write',
+                arguments: {
+                  'path': 'app.js',
+                  if (!read)
+                    'content': step == 1
+                        ? 'original();'
+                        : concurrent && step == 6
+                        ? 'manual(); updated();'
+                        : 'original(); updated();',
+                },
+              ),
+            ),
+            LlmFinish('tool-calls'),
+          ];
+        });
+        for (final task in ['Implement the script', 'Extend the script']) {
+          await run(
+            SessionRunner(
+              root: root.path,
+              store: store,
+              config: config,
+              client: client,
+            ),
+            task,
+          );
+        }
+        expect(
+          results[concurrent ? 4 : 3],
+          contains(concurrent ? 'manual();' : 'original();'),
+        );
+        if (concurrent) expect(results[5], contains('predates'));
+        expect(
+          await file.readAsString(),
+          concurrent ? 'manual(); updated();' : 'original(); updated();',
+        );
+      },
+    );
+  }
 
   test(
     'write can repair a previously modified file after a fresh read',
@@ -1096,6 +1425,265 @@ void main() {
     });
   }
 
+  test(
+    'Android verifies the latest HTML change without demanding a shell',
+    () async {
+      simulatedHostPlatform = 'android';
+      addTearDown(() => simulatedHostPlatform = null);
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final n = client.requests.length;
+        if (n == 1) {
+          return invoke(n, 'write', {
+            'path': 'index.html',
+            'content': '<button id="save">OK</button>',
+          });
+        }
+        if (n == 3) {
+          return invoke(n, 'check_ui', {
+            'selectors': ['#save'],
+          });
+        }
+        return [LlmTextDelta('done'), LlmFinish('stop')];
+      });
+      await scripted(client, 'Добавь кнопку сохранения и проверь страницу');
+      expect(client.requests, hasLength(4));
+      expect(client.requests[2].messages.last.text, contains('check_ui'));
+      expect(
+        client.requests.last.messages.last.text,
+        startsWith('PASS static HTML'),
+      );
+      expect(session.messages.last.diagnostic, isFalse);
+    },
+  );
+
+  test(
+    'Android checks static assets and selectors without desktop tools',
+    () async {
+      simulatedHostPlatform = 'android';
+      addTearDown(() => simulatedHostPlatform = null);
+      final check = defaultTools().singleWhere((t) => t.name == 'check_ui');
+      final ctx = ToolContext(root: root.path, sessionId: 's', callId: 'ui');
+      await Directory('${root.path}/js').create();
+      final page = File('${root.path}/index.html');
+      await page.writeAsString(
+        '<button id="save"></button><script src="js/app.js"></script>',
+      );
+      await expectLater(check.execute({}, ctx), throwsA(isA<ToolFailure>()));
+      await File(
+        '${root.path}/js/app.js',
+      ).writeAsString('throw Error("not executed")');
+      final pass = await check.execute({
+        'selectors': ['#save'],
+      }, ctx);
+      expect(pass.content, startsWith('PASS static HTML'));
+      expect(pass.metadata['staticOnly'], isTrue);
+      final fail = await check.execute({
+        'selectors': ['#other'],
+      }, ctx);
+      expect(fail.metadata['missing'], ['#other']);
+      await page.writeAsString('<script src="../escape.js"></script>');
+      await expectLater(check.execute({}, ctx), throwsA(isA<ToolFailure>()));
+    },
+  );
+
+  test('incomplete tool arguments never erase a file or a match', () async {
+    final tools = {for (final t in defaultTools()) t.name: t};
+    final file = await File('${root.path}/keep.txt').writeAsString('keep me');
+    final ctx = await current('keep.txt');
+    for (final invalid in [null, 123, false]) {
+      await expectLater(
+        tools['write']!.execute({'path': 'keep.txt', 'content': ?invalid}, ctx),
+        throwsA(isA<ToolFailure>()),
+      );
+      await expectLater(
+        tools['edit']!.execute({
+          'path': 'keep.txt',
+          'oldString': 'keep',
+          'newString': ?invalid,
+        }, ctx),
+        throwsA(isA<ToolFailure>()),
+      );
+    }
+    expect(await file.readAsString(), 'keep me');
+    await tools['edit']!.execute({
+      'path': 'keep.txt',
+      'oldString': ' me',
+      'newString': '',
+    }, ctx);
+    expect(await file.readAsString(), 'keep');
+  });
+
+  test(
+    'overflow retry omits large past writes without modifying the journal',
+    () async {
+      final content = 'abc' * 2000;
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final step = client.requests.length;
+        if (step == 1) {
+          return invoke(step, 'write', {
+            'path': 'demo.txt',
+            'content': content,
+          });
+        }
+        if (step == 2) {
+          throw LlmException('full', isContextOverflow: true);
+        }
+        return [LlmTextDelta('done'), LlmFinish('stop')];
+      });
+      await scripted(client, 'Implement a sample');
+      expect(client.requests, hasLength(3));
+      final compact = client.requests.last.messages
+          .expand((m) => m.toolCalls)
+          .single;
+      expect(compact.id, 'call-1');
+      expect(compact.arguments['content'], contains('omitted'));
+      expect(client.requests.last.messages.last.toolCallId, compact.id);
+      final restored = (await SessionStore(root.path).get(session.id))!;
+      final part = restored.messages
+          .expand((m) => m.parts.whereType<ToolPart>())
+          .single;
+      expect(part.state.input?['content'], content);
+      expect(await File('${root.path}/demo.txt').readAsString(), content);
+    },
+  );
+
+  test(
+    'overflow on a later turn retries once and preserves the latest request',
+    () async {
+      await scripted(
+        ScriptClient((_) => [LlmTextDelta('ok'), LlmFinish('stop')]),
+        'old goal',
+      );
+      final client = ScriptClient(
+        (_) => throw LlmException('full', isContextOverflow: true),
+      );
+      await scripted(client, 'new goal');
+      expect(client.requests, hasLength(2));
+      expect(client.requests.last.messages.last.text, 'new goal');
+      expect(
+        client.requests.last.messages.map((m) => m.text),
+        isNot(contains('old goal')),
+      );
+      expect(session.messages.last.diagnostic, isTrue);
+    },
+  );
+
+  test(
+    'Android tool selection omits irrelevant schemas and expands on demand',
+    () async {
+      simulatedHostPlatform = 'android';
+      addTearDown(() => simulatedHostPlatform = null);
+      final tools = defaultTools();
+      final selected = toolsForTask(
+        tools,
+        'Добавь стиль в index.html',
+        8192,
+      ).map((t) => t.name);
+      expect(selected, containsAll(['read', 'edit', 'write', 'check_ui']));
+      expect(selected, isNot(contains('shell')));
+      expect(toolsForTask(tools, 'continue', 8192), same(tools));
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final n = client.requests.length;
+        if (n == 1) return invoke(n, 'project_diff', {});
+        return [LlmTextDelta('ok'), LlmFinish('stop')];
+      });
+      await scripted(client, 'Inspect notes');
+      expect(
+        client.requests.first.tools.map((t) => t.name),
+        isNot(contains('project_diff')),
+      );
+      expect(
+        client.requests.last.tools.map((t) => t.name),
+        contains('project_diff'),
+      );
+    },
+  );
+
+  test('Android stages offline assets and returns WebView errors', () async {
+    simulatedHostPlatform = 'android';
+    addTearDown(() {
+      simulatedHostPlatform = null;
+      androidPageCheck = null;
+    });
+    await File('${root.path}/index.html').writeAsString(
+      '<link rel="stylesheet" href="style.css"><script src="main.js"></script>',
+    );
+    await File('${root.path}/style.css').writeAsString('body{color:red}');
+    await File('${root.path}/main.js').writeAsString('throw Error("broken");');
+    androidPageCheck = (page, width) async {
+      expect(width, 360);
+      expect(page, contains('sandbox="allow-scripts"'));
+      expect(page, contains('data:text&#47;css;base64'));
+      expect(page, contains('data:text&#47;javascript;base64'));
+      return '{"missing":[],"errors":["broken"],"overflow":false}';
+    };
+    final ui = defaultTools().singleWhere((t) => t.name == 'check_ui');
+    final result = await ui.execute({
+      'width': 360,
+    }, ToolContext(root: root.path, sessionId: 's', callId: 'ui'));
+    expect(result.content, startsWith('FAIL Android WebView'));
+    expect(result.content, contains('broken'));
+  });
+
+  test('SSH is scoped to one request with no local shell fallback', () async {
+    late ScriptClient client;
+    client = ScriptClient((request) {
+      final n = client.requests.length;
+      if (n == 1) {
+        return invoke(n, 'ssh_exec', {'command': 'cd demo && flutter test'});
+      }
+      return [LlmTextDelta('ok'), LlmFinish('stop')];
+    });
+    final runner = SessionRunner(
+      root: root.path,
+      config: config,
+      store: store,
+      client: client,
+    );
+    final commands = <String>[];
+    await runner.prompt(
+      session,
+      '/ssh run tests',
+      remote: (command, stop) async {
+        commands.add(command);
+        return 'remote passed';
+      },
+    );
+    while (runner.isBusy(session.id)) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(commands, ['cd demo && flutter test']);
+    expect(client.requests.first.tools.map((t) => t.name), ['ssh_exec']);
+    expect(client.requests.last.messages.last.text, 'remote passed');
+    await run(runner, 'hello');
+    expect(
+      client.requests.last.tools.map((t) => t.name),
+      isNot(contains('ssh_exec')),
+    );
+  });
+
+  test('SSH cancellation discards late results', () async {
+    final stop = Completer<void>();
+    final tool = remoteCommandTool((_, stopped) async {
+      await stopped;
+      return 'late';
+    }, stop.future);
+    final result = tool.execute(
+      {'command': 'pwd'},
+      ToolContext(
+        root: root.path,
+        sessionId: 's',
+        callId: 'ssh',
+        isCancelled: () => stop.isCompleted,
+      ),
+    );
+    stop.complete();
+    await expectLater(result, throwsA(isA<ToolFailure>()));
+  });
+
   test('android host simulation is advertised in the system prompt', () async {
     simulatedHostPlatform = 'android';
     addTearDown(() => simulatedHostPlatform = null);
@@ -1283,54 +1871,64 @@ void main() {
     expect(
       session.messages
           .expand((message) => message.parts.whereType<ToolPart>())
-          .where((part) => part.tool == 'read' && part.state.status == 'completed'),
+          .where(
+            (part) => part.tool == 'read' && part.state.status == 'completed',
+          ),
       isEmpty,
     );
   });
 
-  test('long tool results are compacted before the next model request', () async {
-    final body = 'alpha\n' * 4000;
-    await File('${root.path}/big.txt').writeAsString(body);
-    late ScriptClient client;
-    client = ScriptClient((request) {
-      final step = client.requests.length;
-      if (step <= 7) {
-        return [
-          LlmToolCallEvent(
-            LlmToolCall(
-              id: 'read-$step',
-              name: 'read',
-              arguments: {'path': 'big.txt', 'offset': step},
+  test(
+    'long tool results are compacted before the next model request',
+    () async {
+      final body = 'alpha\n' * 4000;
+      await File('${root.path}/big.txt').writeAsString(body);
+      late ScriptClient client;
+      client = ScriptClient((request) {
+        final step = client.requests.length;
+        if (step <= 7) {
+          return [
+            LlmToolCallEvent(
+              LlmToolCall(
+                id: 'read-$step',
+                name: 'read',
+                arguments: {'path': 'big.txt', 'offset': step},
+              ),
             ),
+            LlmFinish('tool-calls'),
+          ];
+        }
+        final tools = request.messages.where(
+          (message) => message.role == 'tool',
+        );
+        expect(
+          tools.any((message) => message.text.contains('[compacted ')),
+          isTrue,
+        );
+        return [LlmTextDelta('Готово.'), LlmFinish('stop')];
+      });
+      await run(
+        SessionRunner(
+          root: root.path,
+          store: store,
+          config: OpencodeConfig(
+            selectedModel: 'ollama/test',
+            nativeTools: true,
+            providers: {
+              'ollama': ProviderConfig(
+                id: 'ollama',
+                type: 'ollama',
+                baseURL: 'http://localhost',
+                contextTokens: 8192,
+              ),
+            },
           ),
-          LlmFinish('tool-calls'),
-        ];
-      }
-      final tools = request.messages.where((message) => message.role == 'tool');
-      expect(tools.any((message) => message.text.contains('[compacted ')), isTrue);
-      return [LlmTextDelta('Готово.'), LlmFinish('stop')];
-    });
-    await run(
-      SessionRunner(
-        root: root.path,
-        store: store,
-        config: OpencodeConfig(
-          selectedModel: 'ollama/test',
-          nativeTools: true,
-          providers: {
-            'ollama': ProviderConfig(
-              id: 'ollama',
-              type: 'ollama',
-              baseURL: 'http://localhost',
-              contextTokens: 8192,
-            ),
-          },
+          client: client,
         ),
-        client: client,
-      ),
-      'Прочитай big.txt несколько раз',
-    );
-  });
+        'Прочитай big.txt несколько раз',
+      );
+    },
+  );
 
   test('text tool call JSON runs when native tool_calls are missing', () async {
     await File('${root.path}/hello.txt').writeAsString('from disk');
@@ -1371,10 +1969,7 @@ void main() {
     client = ScriptClient((request) {
       if (client.requests.length == 1) {
         expect(request.messages.first.text, contains('Host platform:'));
-        expect(
-          request.messages.first.text,
-          contains(Platform.operatingSystem),
-        );
+        expect(request.messages.first.text, contains(Platform.operatingSystem));
         return [
           LlmTextDelta(
             r'{"name":"project_diff","arguments":{}}\n'

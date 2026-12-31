@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import '../core/commands/commands.dart';
 import '../editor/buffer/text_buffer.dart' show TextPoint;
+import '../core/opencode/file_review.dart';
 import '../core/opencode/tools.dart' show notifyGraphSave, closeCodeGraph;
 import '../core/flutter/flutter_runner.dart';
 import '../core/dotnet/dotnet_runner.dart';
@@ -132,6 +133,7 @@ class IdeSession {
     required this.git,
   }) {
     documents.onSaved = (uri) {
+      AgentFileReview.editorSaved(uri);
       notifyGraphSave(uri);
       markGitFileChanged(uri);
     };

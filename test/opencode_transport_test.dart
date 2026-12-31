@@ -6,6 +6,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:tamtoot/features/agent_timeline.dart';
 import 'package:tamtoot/core/opencode/engine.dart';
 import 'package:tamtoot/core/opencode/config.dart';
 import 'package:tamtoot/core/opencode/llm.dart';
@@ -72,6 +74,57 @@ ProviderConfig _provider(int port) => ProviderConfig(
 );
 
 void main() {
+  test('Riverpod streams two turns without duplicating history or mixing sessions', () async {
+    final project = await Directory.systemTemp.createTemp('agent-timeline-');
+    final engine = OpencodeEngine.forProject(project.path);
+    addTearDown(() async {
+      OpencodeEngine.restart(project.path);
+      await project.delete(recursive: true);
+    });
+    final gate = Completer<void>();
+    final mock = _MockOllama(responder: (body) async {
+      await gate.future;
+      return _textReply('reply');
+    });
+    final port = await mock.start();
+    addTearDown(mock.stop);
+    await engine.saveConfig(OpencodeConfig(
+      selectedModel: 'ollama/test', providers: {'ollama': _provider(port)},
+    ));
+    final id = await engine.createSession();
+    final other = await engine.createSession();
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final provider = agentTimelineProvider((api: engine, id: id));
+    final running = Completer<void>();
+    final first = Completer<AgentTimeline>();
+    final second = Completer<AgentTimeline>();
+    final subscription = container.listen(provider, (_, state) {
+      final value = state.asData?.value;
+      if (value == null) return;
+      if (value.running && value.entries.isNotEmpty && !running.isCompleted) running.complete();
+      if (value.running) return;
+      if (value.entries.length == 2 && !first.isCompleted) first.complete(value);
+      if (value.entries.length == 4 && !second.isCompleted) second.complete(value);
+    });
+    await container.read(provider.future);
+    await engine.promptAsync(id, 'one', mode: AgentMode.chat);
+    await running.future.timeout(const Duration(seconds: 5));
+    gate.complete();
+    final a = await first.future.timeout(const Duration(seconds: 5));
+    await engine.promptAsync(id, 'two', mode: AgentMode.chat);
+    final b = await second.future.timeout(const Duration(seconds: 5));
+    expect(b.entries.first, same(a.entries.first));
+    expect(b.entries.map((e) => e.blocks.single.text), ['one','reply','two','reply']);
+    final otherProvider = agentTimelineProvider((api: engine, id: other));
+    final otherSubscription = container.listen(otherProvider, (_, _) {});
+    expect((await container.read(otherProvider.future)).entries, isEmpty);
+    otherSubscription.close();
+    subscription.close();
+    await container.pump();
+    expect(container.exists(provider), isFalse);
+  });
+
   test('cancelling an unanswered provider request closes its socket', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(server.close);

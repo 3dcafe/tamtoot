@@ -102,7 +102,9 @@ class _NavigationIndex {
         if (!seen.add((line,column))) continue;
         if (column < 0
             ? matches.any((d) => d.$1 == source.path && d.$2 == line)
-            : source.declarations.containsKey('$line:$column')) continue;
+            : source.declarations.containsKey('$line:$column')) {
+          continue;
+        }
         final resolved = _resolve(source,name,line,column);
         if (alias && resolved == null) continue;
         if (selected != null && resolved != null && resolved != selected) continue;

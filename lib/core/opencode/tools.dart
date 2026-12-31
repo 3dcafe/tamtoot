@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data' show BytesBuilder, Uint8List;
 
+import 'package:analyzer/dart/analysis/utilities.dart' show parseString;
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:html/parser.dart' as html;
 import 'package:html/dom.dart' as dom;
@@ -16,7 +17,9 @@ import 'package:analyzer/dart/element/element.dart' as el;
 import 'package:analyzer/dart/element/type.dart' as types;
 
 import 'llm.dart';
+import 'file_review.dart';
 
+part 'agent_tools.dart';
 part 'code_graph.dart';
 part 'continuity.dart';
 part 'graph_navigation.dart';
@@ -60,18 +63,51 @@ class ToolContext {
     required this.root,
     required this.sessionId,
     required this.callId,
+    this.outputLimit = maxToolOutputChars,
     this.createOnly = false,
     this.preserveExisting = false,
     this.lastRead,
     this.review,
+    this.fileReview,
     this.isCancelled,
     this.onProcess,
   });
 
+  final int outputLimit;
   final bool createOnly;
   final bool preserveExisting;
   final ReadWindow? lastRead;
   final TurnReview? review;
+  final AgentFileReview? fileReview;
+
+  Future<void> writeTracked(File file, List<int>? before, List<int> after) async {
+    if (before != null && fileReview != null) {
+      await _checkExistingFile(this, file, file.path);
+      if (!sameBytes(await file.readAsBytes(), before)) {
+        throw const ToolFailure('File changed before writing. Read it again.', needsFreshRead: true);
+      }
+    }
+    checkActive();
+    if (before == null) {
+      final base = Directory(await Directory(root).resolveSymbolicLinks()).uri;
+      final parent = Directory(await file.parent.resolveSymbolicLinks()).uri;
+      if (!parent.toString().startsWith(base.toString())) {
+        throw const ToolFailure('Cannot create a file outside the project.');
+      }
+      checkActive();
+      await file.create(exclusive: true);
+      checkActive();
+    }
+    await file.writeAsBytes(after);
+    await verifyWrite(file, before, after);
+  }
+
+  Future<void> verifyWrite(File file, List<int>? before, List<int> after) async {
+    if (!sameBytes(await file.readAsBytes(), after)) {
+      throw ToolFailure('Content verification failed: ${file.path}. Read again before editing.', needsFreshRead: true);
+    }
+    fileReview?.record(sessionId, file, before, after);
+  }
   final bool Function()? isCancelled;
   final void Function(Process?)? onProcess;
 
@@ -248,6 +284,7 @@ Tool _updatePlan() => Tool(
 // --------------------------------------------------------------------- read
 
 const _readCap = 2000;
+const maxToolOutputChars = 24000;
 
 Tool _read() => Tool(
   name: 'read',
@@ -345,29 +382,38 @@ Tool _read() => Tool(
         'Offset $offset is out of range: $path has ${lines.length} lines.',
       );
     }
-    final page = lines.skip(offset - 1).take(limit).toList();
-    final buffer = StringBuffer(
-      page.isEmpty
-          ? 'Read file $path, 0 lines'
-          : 'Read file $path, lines $offset-${offset + page.length - 1}',
-    );
-    for (var i = 0; i < page.length; i++) {
-      buffer.write('\n${offset + i}: ${page[i]}');
+    // Keep the entire page, including its continuation hint, in the
+    // runner's output budget. Only expose complete lines for editing.
+    final body = StringBuffer();
+    var next = offset;
+    while (next <= lines.length && next - offset < limit) {
+      final line = '\n$next: ${lines[next - 1]}';
+      if (body.length + line.length + path.length + 160 > context.outputLimit) {
+        if (next == offset) {
+          throw ToolFailure(
+            'Line $next in $path exceeds the output limit. Use grep to locate '
+            'a smaller match or read the next line with offset ${next + 1}.',
+          );
+        }
+        break;
+      }
+      body.write(line);
+      next++;
     }
-    if (offset - 1 + page.length < lines.length) {
-      buffer.write(
-        '\n[Output truncated. Continue reading with offset: ${offset + page.length}]',
-      );
+    final header = lines.isEmpty
+        ? 'Read file $path, 0 lines'
+        : 'Read file $path, lines $offset-${next - 1}';
+    if (next <= lines.length) {
+      body.write('\n[Output truncated. Continue reading with offset: $next]');
     }
     return ToolResult(
-      buffer.toString(),
+      '$header$body',
       metadata: {
-        if (buffer.length <= 24000 && page.isNotEmpty)
-          'readWindow': (
-            digest: sha256.convert(raw).toString(),
-            start: offset,
-            end: offset + page.length - 1,
-          ),
+        'readWindow': (
+          digest: sha256.convert(raw).toString(),
+          start: lines.isEmpty ? 1 : offset,
+          end: lines.isEmpty ? 1 : next - 1,
+        ),
       },
     );
   },
@@ -514,11 +560,35 @@ String _capDiagnostics(String file, List<String> errors) {
   ].join('\n');
 }
 
-Future<String> _fileCheck(ToolContext context, String path) async {
+String _syntaxCheck(String path, List<int> bytes) {
+  final source = utf8.decode(bytes);
+  if (path.toLowerCase().endsWith('.json')) {
+    try {
+      jsonDecode(source);
+    } on FormatException catch (e) {
+      final line = '\n'.allMatches(source.substring(0, e.offset ?? 0)).length + 1;
+      return _capDiagnostics(path, ['JSON line $line: ${e.message}']);
+    }
+    return '';
+  }
+  final parsed = parseString(content: source, throwIfDiagnostics: false);
+  return _capDiagnostics(path, [
+    for (final error in parsed.errors.take(_maxSourceErrors))
+      'Dart ${parsed.lineInfo.getLocation(error.offset)}: ${error.message}',
+  ]);
+}
+
+Future<String> _fileCheck(ToolContext context, String path, List<int> raw) async {
   final absolute = context.resolve(path).absolute;
   final lower = absolute.toLowerCase();
   final root = context.resolve('').absolute;
   try {
+    if (lower.endsWith('.json') || lower.endsWith('.dart')) {
+      context.checkActive();
+      final syntax = await Isolate.run(() => _syntaxCheck(path, raw));
+      context.checkActive();
+      if (syntax.isNotEmpty || lower.endsWith('.json')) return syntax;
+    }
     if (lower.endsWith('.cs')) {
       final project = _nearestFile(File(absolute).parent.path, root, '.csproj');
       final dotnet = _toolExecutable('dotnet');
@@ -625,7 +695,7 @@ Future<void> _hoistFileUsings(ToolContext context, String path) async {
   final hoisted = _hoistCSharpUsings(source);
   if (hoisted == source) return;
   context.checkActive();
-  await file.writeAsBytes([
+  await context.writeTracked(file, raw, [
     if (hasBom) ...[0xef, 0xbb, 0xbf],
     ...utf8.encode(hoisted),
   ]);
@@ -639,7 +709,7 @@ Future<ToolResult> _finishMutation(
 }) async {
   await _hoistFileUsings(context, path);
   final raw = await File(context.resolve(path).absolute).readAsBytes();
-  final check = await _fileCheck(context, path);
+  final check = await _fileCheck(context, path, raw);
   return ToolResult(
     check.isEmpty ? message : '$message\n\n$check',
     metadata: {
@@ -1011,7 +1081,7 @@ Tool _editLines() => Tool(
     final bom =
         raw.length >= 3 && raw[0] == 239 && raw[1] == 187 && raw[2] == 191;
     context.checkActive();
-    await file.writeAsBytes([if (bom) ...raw.take(3), ...utf8.encode(output)]);
+    await context.writeTracked(file, raw, [if (bom) ...raw.take(3), ...utf8.encode(output)]);
     return _finishMutation(context, path, 'Updated $path lines $start–$end.');
   },
 );
@@ -1041,7 +1111,8 @@ Tool _append() => Tool(
     context.assertCanMutate(path);
     final file = File(context.resolve(path).absolute);
     await _checkExistingFile(context, file, path);
-    final current = await file.readAsString();
+    final raw = await file.readAsBytes();
+    final current = utf8.decode(raw);
     if (current.contains('\x00')) throw ToolFailure('Not a text file: $path');
     final eol = current.contains('\r\n') ? '\r\n' : '\n';
     final lines = content.replaceAll('\r\n', '\n').replaceAll('\n', eol);
@@ -1056,7 +1127,9 @@ Tool _append() => Tool(
         ? ''
         : eol;
     context.checkActive();
-    await file.writeAsString('$separator$lines', mode: FileMode.append);
+    final suffix = utf8.encode('$separator$lines');
+    await file.writeAsBytes(suffix, mode: FileMode.append);
+    await context.verifyWrite(file, raw, [...raw, ...suffix]);
     return _finishMutation(
       context,
       path,
@@ -1118,7 +1191,10 @@ Tool _write() => Tool(
   ),
   execute: (input, context) async {
     final path = '${input['path'] ?? ''}';
-    final content = '${input['content'] ?? ''}';
+    final content = input['content'];
+    if (content is! String || input['path'] is! String || path.trim().isEmpty) {
+      throw const ToolFailure('write requires path and content strings. Send the full content explicitly.');
+    }
     context.assertCanMutate(path);
     final resolved = context.resolve(path);
     final file = File(resolved.absolute);
@@ -1127,56 +1203,47 @@ Tool _write() => Tool(
     if (context.createOnly && existed) {
       throw ToolFailure('File already exists: $path');
     }
-    // Preserve the byte-order mark of the file being replaced, mirroring
-    // opencode's writeTextPreservingBom.
-    var output = content;
-    if (existed) {
-      final head = await file.openRead(0, 3).expand((c) => c).toList();
-      final hadBom =
-          head.length >= 3 &&
-          head[0] == 0xef &&
-          head[1] == 0xbb &&
-          head[2] == 0xbf;
-      if (hadBom && !content.startsWith('\u{FEFF}')) {
-        output = '\u{FEFF}$content';
-      }
-    }
+    if (existed) await _checkExistingFile(context, file, path);
+    final original = existed ? await file.readAsBytes() : null;
+    final hadBom = original != null && original.length >= 3 &&
+        original[0] == 0xef && original[1] == 0xbb && original[2] == 0xbf;
+    final output = hadBom && !content.startsWith('\u{FEFF}') ? '\u{FEFF}$content' : content;
     final bytes = utf8.encode(output);
-    if (existed && await file.length() == bytes.length) {
-      final existing = await file.readAsBytes();
-      if (existing.length == bytes.length &&
-          existing.indexed.every((entry) => entry.$2 == bytes[entry.$1])) {
-        return ToolResult(
-          'File already has the requested content: $path',
-          metadata: {'unchangedWritePath': resolved.absolute},
-        );
-      }
+    if (sameBytes(original, bytes)) {
+      return ToolResult(
+        'File already has the requested content: $path',
+        metadata: {'unchangedWritePath': resolved.absolute},
+      );
     }
     if (existed && context.preserveExisting && context.lastRead == null) {
       throw ToolFailure(
         'Preserved $path. Read its current contents, then use edit with an '
         'exact oldString and newString, or append only the new lines at EOF. '
         'After reading the file in this turn, write may replace it.',
+        needsFreshRead: true,
       );
     }
-    if (existed && context.lastRead != null) {
-      _assertCurrentRead(context, path, await file.readAsBytes());
+    if (original != null && context.lastRead != null) {
+      _assertCurrentRead(context, path, original);
+      final window = context.lastRead!;
+      final lineCount = original.where((byte) => byte == 10).length +
+          (original.isNotEmpty && original.last != 10 ? 1 : 0);
+      if (window.start != 1 || window.end < lineCount) {
+        throw ToolFailure(
+          'Only lines ${window.start}-${window.end} of $lineCount were read. '
+          'Use edit_lines on the visible range or append at EOF. '
+          'A partial read cannot authorize a full replacement of $path.',
+        );
+      }
     }
-    if (existed) {
-      _guardPreservedRoutes(context, await file.readAsString(), content);
+    if (original != null) {
+      _guardPreservedRoutes(context, utf8.decode(original), content);
     }
     try {
       context.checkActive();
       await file.parent.create(recursive: true);
       context.checkActive();
-      if (context.createOnly) {
-        await file.create(exclusive: true);
-        context.checkActive();
-      }
-      await file.writeAsBytes(bytes);
-      if (context.createOnly && await file.readAsString() != content) {
-        throw ToolFailure('Content verification failed: $path');
-      }
+      await context.writeTracked(file, original, bytes);
     } on IOException catch (e) {
       throw ToolFailure('Cannot write file $path: $e');
     }
@@ -1494,8 +1561,11 @@ Tool _edit() => Tool(
   ),
   execute: (input, context) async {
     final path = '${input['path'] ?? ''}';
-    final oldString = '${input['oldString'] ?? ''}';
-    final newString = '${input['newString'] ?? ''}';
+    final oldString = input['oldString'];
+    final newString = input['newString'];
+    if (oldString is! String || newString is! String || input['path'] is! String || path.trim().isEmpty) {
+      throw const ToolFailure('edit requires path, oldString and newString strings. Only send an empty newString for an intentional deletion.');
+    }
     final replaceAll = input['replaceAll'] == true;
 
     if (oldString == newString) {
@@ -1595,7 +1665,7 @@ Tool _edit() => Tool(
     }
     try {
       context.checkActive();
-      await file.writeAsBytes([
+      await context.writeTracked(file, raw, [
         if (hasBom || replaced.startsWith('\u{FEFF}')) ...[0xef, 0xbb, 0xbf],
         ...utf8.encode(
           replaced.startsWith('\u{FEFF}') ? replaced.substring(1) : replaced,
@@ -1627,6 +1697,8 @@ String get _hostOs => simulatedHostPlatform ?? Platform.operatingSystem;
 bool get _hostAndroid => _hostOs == 'android';
 
 bool get _hostIOS => _hostOs == 'ios';
+
+bool get mobileAgentHost => _hostAndroid || _hostIOS;
 
 bool get _hostWindows =>
     simulatedHostPlatform == null && Platform.isWindows;

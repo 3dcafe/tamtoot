@@ -135,7 +135,7 @@ class _Client {
     String? cursor;
     final seen = <String>{};
     do {
-      final page = await _request('tools/list', {if (cursor != null) 'cursor': cursor});
+      final page = await _request('tools/list', {'cursor': ?cursor});
       for (final item in page['tools'] as List) {
         final original = item['name'] as String;
         final safe = original.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');

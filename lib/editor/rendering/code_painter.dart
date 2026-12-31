@@ -21,6 +21,7 @@ class CodePainter extends CustomPainter {
     required this.scrollX,
     required this.lineHeight,
     required this.focused,
+    this.highlightLine = true,
     required this.composing,
     required this.visibleLines,
     required this.foldRegions,
@@ -35,6 +36,7 @@ class CodePainter extends CustomPainter {
   final TextStyle style;
   final double scrollY, scrollX, lineHeight;
   final bool focused;
+  final bool highlightLine;
   final TextRange composing;
   final List<int> visibleLines;
   final List<FoldingRegion> foldRegions;
@@ -78,7 +80,7 @@ class CodePainter extends CustomPainter {
       // The first row in a repeated pair belongs to the interactive call hint.
       if (displayLine+1 < visibleLines.length && visibleLines[displayLine+1] == line) continue;
       final y = displayLine * lineHeight - scrollY;
-      if (line == current.line) {
+      if (highlightLine && line == current.line) {
         canvas.drawRect(
           Rect.fromLTWH(0, y, size.width, lineHeight),
           paint..color = Color(theme.color('currentLine')),
