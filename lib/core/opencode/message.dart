@@ -11,19 +11,27 @@ int _now() => DateTime.now().millisecondsSinceEpoch;
 /// A tool call lifecycle state (`pending` while the provider streams the
 /// call, `running` while the local tool executes, then `completed`/`error`).
 class ToolState {
-  ToolState({required this.status, this.input, this.output, this.error});
+  ToolState({
+    required this.status,
+    this.input,
+    this.output,
+    this.error,
+    this.verifiedSteps,
+  });
 
   /// `pending` | `running` | `completed` | `error`
   String status;
   Map<String, dynamic>? input;
   String? output;
   String? error;
+  int? verifiedSteps;
 
   Map<String, dynamic> toJson() => {
     'status': status,
     if (input != null) 'input': input,
     if (output != null) 'output': output,
     if (error != null) 'error': error,
+    if (verifiedSteps != null) 'verifiedSteps': verifiedSteps,
   };
 
   factory ToolState.fromJson(Map<String, dynamic> json) => ToolState(
@@ -33,6 +41,7 @@ class ToolState {
         : null,
     output: json['output'] as String?,
     error: json['error'] as String?,
+    verifiedSteps: json['verifiedSteps'] as int?,
   );
 }
 

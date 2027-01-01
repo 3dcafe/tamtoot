@@ -212,6 +212,7 @@ class LlmRequest {
     this.tools = const [],
     this.toolChoice = 'auto',
     this.ollamaOutputTokens,
+    this.shortReply = false,
   });
 
   final ProviderConfig provider;
@@ -225,6 +226,7 @@ class LlmRequest {
 
   /// Per-attempt override for Ollama output-limit recovery.
   final int? ollamaOutputTokens;
+  final bool shortReply;
 }
 
 /// Short, sanitized error text for UI and history: never includes the
@@ -421,7 +423,9 @@ class LlmClient {
         'tools': [for (final tool in request.tools) tool.toJson()],
       'stream': true,
       'options': options,
-      if (provider.thinkingLevel != null || provider.think != null)
+      if (request.shortReply && provider.think != null)
+        'think': false
+      else if (provider.thinkingLevel != null || provider.think != null)
         'think': provider.thinkingLevel ?? provider.think,
     }, timeout: timeout);
 
@@ -541,6 +545,7 @@ class LlmClient {
     final response = await _post(http, endpoint, {
       'model': request.model,
       'messages': _openAiMessages(request),
+      if (request.shortReply) 'max_tokens': 128,
       if (request.tools.isNotEmpty && request.toolChoice != 'none')
         'tools': [for (final tool in request.tools) tool.toJson()],
       if (request.toolChoice == 'none') 'tool_choice': 'none',

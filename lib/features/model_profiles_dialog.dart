@@ -30,6 +30,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   bool get _autoTune => _automatic[_providerId] ?? true;
   var _think = false;
   var _nativeTools = false;
+  var _suggestNext = false;
   var _contextTokens = ProviderConfig.defaultContextTokens;
   var _outputTokens = ProviderConfig.defaultOutputTokens;
   String? _error;
@@ -89,6 +90,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
           '${ollama?.timeoutSeconds ?? ProviderConfig.defaultTimeoutSeconds}';
       _temperature.text = ollama?.temperature?.toString() ?? '';
       _nativeTools = config.nativeTools;
+      _suggestNext = config.suggestNext;
       final selected = config.selectedModel;
       if (selected != null && selected.startsWith('ollama/')) {
         _selectedModel = selected.substring('ollama/'.length);
@@ -203,6 +205,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       config.providers[provider.id] = provider;
       config.selectedModel = '${provider.id}/$model';
       config.nativeTools = _nativeTools;
+      config.suggestNext = _suggestNext;
       try {
         await engine.saveConfig(config, global: true);
         widget.session.notifyAgentCatalogChanged();
@@ -244,6 +247,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
     final model = _selectedModel;
     config.selectedModel = model == null ? null : 'ollama/$model';
     config.nativeTools = _nativeTools;
+    config.suggestNext = _suggestNext;
     try {
       await engine.saveConfig(config, global: true);
       widget.session.notifyAgentCatalogChanged();
@@ -451,6 +455,18 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
           ),
           const SizedBox(height: 8),
         ],
+        CheckboxListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: Text(Localizations.localeOf(context).languageCode == 'ru'
+              ? 'Предлагать следующий шаг'
+              : 'Suggest a next step'),
+          subtitle: Text(Localizations.localeOf(context).languageCode == 'ru'
+              ? 'После выполнения задачи отправить модели один дополнительный запрос. Предложение можно отредактировать.'
+              : 'One extra model request after a successful task. Review the suggestion before sending.'),
+          value: _suggestNext,
+          onChanged: (value) => setState(() => _suggestNext = value ?? false),
+        ),
         SwitchListTile(
           dense: true,
           contentPadding: EdgeInsets.zero,

@@ -16,6 +16,8 @@ import 'agent_context_meter.dart';
 import 'agent_files.dart';
 import 'agent_templates.dart';
 import 'agent_timeline.dart';
+import 'agent_web_status.dart';
+import 'agent_next_action.dart';
 
 part 'agent_messages.dart';
 
@@ -156,6 +158,7 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
         _drafts[current] = _input.value.copyWith(composing: TextRange.empty);
       }
     }
+    _nextAction = null;
     _sessionId = next;
     _input.value = _drafts.remove(next) ?? TextEditingValue.empty;
     _stickToBottom = !_readingHistory.contains(next);
@@ -235,6 +238,7 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
   OpencodeEngine? _api;
 
   AgentMode _mode = AgentMode.agent;
+  NextActionKey? _nextAction;
   var _starting = false;
   String? _error;
   ({OpencodeEngine api, int revision}) _modelKey(OpencodeEngine api) =>
@@ -396,6 +400,12 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
     final historical = _seenSessions.add(id) && !next.running;
     final finished = previous?.running == true && !next.running;
     final entries = next.entries;
+    if (next.running && _nextAction != null) setState(() => _nextAction = null);
+    if (finished && _mode == AgentMode.agent && entries.isNotEmpty &&
+        entries.last.role == 'assistant' && !entries.last.diagnostic) {
+      setState(() => _nextAction = (thread:thread, lastId:entries.last.id,
+          revision:widget.session.agentCatalogRevision));
+    }
     var refreshFiles = false;
     for (final entry in next.updated) {
       if (entry.id.isNotEmpty &&
@@ -857,6 +867,8 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
                 tooltip: 'Session actions',
                 onSelected: (action) {
                   switch (action) {
+                    case 'web-checks':
+                      if (thread != null) showAgentWebChecks(context, thread);
                     case 'files':
                       if (thread != null) unawaited(_reviewFiles(thread));
                     case 'new':
@@ -873,6 +885,16 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
                   }
                 },
                 itemBuilder: (_) => [
+                  if (thread != null)
+                    PopupMenuItem(
+                      value: 'web-checks',
+                      child: Row(children: [
+                        const Icon(Icons.fact_check_outlined, size: 20),
+                        const SizedBox(width: 10),
+                        Flexible(child: Text(Localizations.localeOf(context).languageCode == 'ru'
+                            ? 'Проверки страниц' : 'Page checks')),
+                      ]),
+                    ),
                   if (hasFiles)
                     const PopupMenuItem(
                       value: 'files',
@@ -1000,6 +1022,13 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
                   },
                 ),
             ],
+          ),
+        if (_nextAction case final key? when !locked && key.thread == thread &&
+            _mode == AgentMode.agent && key.revision == widget.session.agentCatalogRevision)
+          AgentNextAction(
+            request:key,
+            controller:_input,
+            dismiss:()=>setState(()=>_nextAction=null),
           ),
         if (_busy && thread != null)
           _TurnStatus(thread: thread, stopping: _stopping),

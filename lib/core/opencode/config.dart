@@ -27,6 +27,7 @@ class OpencodeConfig {
     this.selectedModel,
     Map<String, ProviderConfig>? providers,
     this.nativeTools = false,
+    this.suggestNext = false,
   }) : providers = providers ?? _defaultProviders();
 
   /// `providerID/modelID`, e.g. `ollama/qwen3:14b`.
@@ -35,6 +36,7 @@ class OpencodeConfig {
 
   /// Codex-style loop: native tool calls only, compacted tool history.
   bool nativeTools;
+  bool suggestNext;
 
   static Map<String, ProviderConfig> _defaultProviders() => {
     'ollama': ProviderConfig(
@@ -83,6 +85,7 @@ class OpencodeConfig {
     return OpencodeConfig(
       selectedModel: data['model'] as String?,
       providers: providers,
+      suggestNext: data['suggestNext'] == true,
       nativeTools: data['nativeTools'] == true,
     );
   }
@@ -167,6 +170,7 @@ class OpencodeConfig {
     return OpencodeConfig(
       selectedModel: project?.selectedModel ?? global?.selectedModel,
       providers: providers,
+      suggestNext: global?.suggestNext ?? false,
       nativeTools:
           await _nativeToolsFlag(projectFile) ??
           await _nativeToolsFlag(globalFile) ??
@@ -184,6 +188,7 @@ class OpencodeConfig {
       const JsonEncoder.withIndent('  ').convert({
         if (selectedModel != null) 'model': selectedModel,
         'nativeTools': nativeTools,
+        'suggestNext': suggestNext,
         'providers': {
           for (final entry in providers.entries)
             entry.key: {

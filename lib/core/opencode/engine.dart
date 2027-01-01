@@ -1,4 +1,8 @@
 import 'dart:io';
+import 'dart:convert';
+
+import 'message.dart';
+import 'next_action.dart';
 
 import 'config.dart';
 import 'file_review.dart';
@@ -170,10 +174,26 @@ class OpencodeEngine {
     return [for (final message in session.messages.skip(from)) message.toJson()];
   }
 
+  // A rebuilt panel must not pay for a second request for the same reply.
+  final _suggestedReply = <String,String>{};
+
+  Future<String?> suggestNext(String id, String lastId, NextAction job) async {
+    final config = await readConfig();
+    if (!config.suggestNext || isSessionBusy(id)) return null;
+    final session = await _store.get(id);
+    if (session == null || isSessionBusy(id) || _suggestedReply[id] == lastId ||
+        session.messages.lastOrNull?.id != lastId) {
+      return null;
+    }
+    _suggestedReply[id] = lastId;
+    return job.generate(config, session.messages, lastId);
+  }
+
   /// Start a turn. Subscribers receive progress through [changes].
   Future<void> promptAsync(
     String sessionId,
     String text, {
+    String? repairPage,
     String? providerId,
     String? modelId,
     String? agent,
@@ -192,7 +212,24 @@ class OpencodeEngine {
       final runner = await _resolveRunner();
       if (_starting[sessionId] != token) return;
       _active[sessionId] = runner;
-      await runner.prompt(session, text, mode: mode, remote: remote);
+      PageRetry? retry;
+      if (repairPage != null) {
+        final last = session.messages.reversed
+            .expand((m) => m.parts.reversed.whereType<ToolPart>())
+            .where((p) => p.tool == 'check_ui' &&
+                (p.state.input?['path'] ?? 'index.html') == repairPage).firstOrNull;
+        if(last == null || last.state.input == null ||
+            !(last.state.status=='error' || (last.state.output??'').startsWith('FAIL '))) {
+          throw const OpencodeException('This page no longer has a failed check.');
+        }
+        final args = {...last.state.input!, 'path':repairPage};
+        final failure=last.state.error ?? last.state.output ?? '';
+        retry = (args:args, detail:jsonEncode({
+          'path':repairPage,
+          'error':failure.substring(0,failure.length.clamp(0,800)),
+        }));
+      }
+      await runner.prompt(session, text, mode: mode, remote: remote, retryCheck:retry);
     } on Exception catch (e) {
       throw OpencodeException('$e');
     } finally {

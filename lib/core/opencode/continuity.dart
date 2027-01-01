@@ -139,7 +139,9 @@ Future<String> Function(String html, int width)? androidPageCheck;
 Tool _checkUi() => Tool(
   name: 'check_ui',
   description: _hostAndroid && androidPageCheck != null
-      ? 'Test local HTML, CSS and JavaScript offline in Android WebView. Check selectors, JS errors and horizontal overflow.'
+      ? 'Offline Android WebView. For forms/buttons send actions with dummy data only. '
+            'fill uses string value, click activates, finish with text (contains), value (exact), checked ("true"/"false"), visible or hidden on the result. Use CSS or label:Name. invalid checks browser validity or aria-invalid. '
+            'Use actions for success and invalidActions for task-specific invalid input and expected error on a fresh page. Native constraints are probed automatically.'
       : _hostAndroid || _hostIOS
       ? 'Static HTML only. Check selectors and local CSS/JS references. Cannot run JS or measure layout.'
       : 'Smoke-test a local static HTML page in desktop Chrome. Check selectors, JS errors and overflow. Only sibling CSS and JS files are staged. No remote resources.',
@@ -150,11 +152,37 @@ Tool _checkUi() => Tool(
       'items': {'type': 'string'},
     },
     'width': {'type': 'integer'},
+    if (_hostAndroid && androidPageCheck != null) ...{
+      'actions': _uiActionSchema,
+      'invalidActions': _uiActionSchema,
+    },
   }, []),
   execute: (input, c) async {
     final path = input['path'] ?? 'index.html';
     final selectors = input['selectors'] ?? [];
-    final width = input['width'] ?? 1024;
+    final actions = _actionScript(
+      input['actions'],
+      _hostAndroid && androidPageCheck != null,
+    );
+    final invalid = _actionScript(
+      input['invalidActions'],
+      _hostAndroid && androidPageCheck != null,
+    );
+    if (invalid != '[]' &&
+        (actions == '[]' ||
+            invalid == actions ||
+            !(input['invalidActions'] as List).any((a) => a['op'] == 'fill') ||
+            !const {
+              'text',
+              'visible',
+              'hidden',
+              'invalid',
+            }.contains((input['invalidActions'] as List).last['op']))) {
+      throw const ToolFailure(
+        'Use distinct invalidActions: fill a bad value and finish with invalid, text, visible or hidden to verify rejection.',
+      );
+    }
+    final width = input['width'] ?? (_hostAndroid ? 390 : 1024);
     if (path is! String ||
         !path.endsWith('.html') ||
         selectors is! List ||
@@ -226,15 +254,50 @@ Tool _checkUi() => Tool(
         );
       }
       final query = jsonEncode(selectors).replaceAll('<', r'\u003c');
-      final script = dom.Element.tag('script')
-        ..text =
-            """
-const errorsForTamtoot=[];
-addEventListener('error',e=>errorsForTamtoot.push(e.message||'Resource error'),true);
-addEventListener('load',()=>{
- const missing=$query.filter(s=>!document.querySelector(s));
- parent.postMessage({missing,errors:errorsForTamtoot,overflow:document.documentElement.scrollWidth>innerWidth},'*');
-});
+      // Ignore unrelated messages posted by application scripts.
+      final random = math.Random.secure();
+      final ticket = base64UrlEncode(
+        List.generate(16, (_) => random.nextInt(256)),
+      );
+      final script = dom.Element.tag('script');
+      String harness(
+        String scenario,
+        bool negative,
+        String selectorQuery,
+        String anchors,
+      ) =>
+          """
+(()=>{
+ document.currentScript.remove();
+ const report=parent.postMessage.bind(parent);
+ const errors=[],badCases=[],negative=$negative;
+ const anchors=$anchors,found={},moved={};
+ let phase='Page load';
+ const record=value=>{
+   if(errors.length<6) errors.push((phase+': '+String(value)).slice(0,320));
+ };
+ addEventListener('error',e=>{
+   const asset=e.target && e.target.tagName;
+   if(asset && asset!=='SCRIPT' && asset!=='LINK') return;
+   record((e.message||'Resource error: '+asset)+(e.lineno?' at '+e.lineno+':'+e.colno:''));
+ },true);
+ addEventListener('unhandledrejection',e=>record('Rejected promise: '+e.reason));
+ ${webView != null ? _discoverUi + _uiIdentity + _runUiActions : ''}
+ addEventListener('load',()=>setTimeout(async ()=>{
+   const steps=$scenario;
+   const controls=steps.length || typeof inventory!=='function' ? [] : inventory();
+   let passed=0;
+   if(steps.length) {
+     try { passed=await runSteps(steps); await pause(150); }
+     catch(e){record('Interaction failed: '+e.message)}
+   }
+   const missing=(negative?[]:$selectorQuery).filter(s=>{
+     try {return !document.querySelector(s)}
+     catch(e){record('Invalid selector: '+s);return true}
+   });
+   report({ticket:'$ticket',missing,errors,passed,controls,badCases,found,moved,overflow:document.documentElement.scrollWidth>innerWidth},'*');
+ },200));
+})();
 """;
       doc.head!.nodes.insert(0, script);
       doc.head!.nodes.insert(
@@ -244,16 +307,195 @@ addEventListener('load',()=>{
           ..attributes['content'] =
               "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; base-uri 'none'; form-action 'none'",
       );
-      final frame = const HtmlEscape().convert(doc.outerHtml);
-      final wrapper = await File('${dir.path}/test.html').writeAsString(
-        '''<!doctype html><title>pending</title><script>onmessage=e=>document.title=JSON.stringify(e.data)</script><iframe sandbox="allow-scripts" width="$width" height="900" srcdoc="$frame"></iframe>''',
-      );
+      String render(
+        String scenario, {
+        bool negative = false,
+        int? viewport,
+        List? expectedSelectors,
+        Map anchors = const {},
+      }) {
+        final selectorQuery = expectedSelectors == null
+            ? query
+            : jsonEncode(expectedSelectors).replaceAll('<', r'\u003c');
+        script.text = harness(
+          scenario,
+          negative,
+          selectorQuery,
+          jsonEncode(anchors).replaceAll('<', r'\u003c'),
+        );
+        final frame = const HtmlEscape().convert(doc.outerHtml);
+        return '''<!doctype html><title>pending</title><script>onmessage=e=>{if(e.source===frames[0]&&e.data&&e.data.ticket==='$ticket'){const {missing,errors,overflow,passed,controls,badCases,found,moved}=e.data;document.title=JSON.stringify({missing,errors,overflow,passed,controls,badCases,found,moved})}}</script><iframe sandbox="allow-scripts" width="${viewport ?? width}" height="900" srcdoc="$frame"></iframe>''';
+      }
+
       if (webView != null) {
         c.checkActive();
-        final title = await webView(await wrapper.readAsString(), width);
+        final title = await webView(render(actions), width);
         c.checkActive();
-        return _browserReport(title, android: true);
+        final positive = _browserReport(
+          title,
+          android: true,
+          task: c.uiTask,
+          expected: (input['actions'] as List?)?.length ?? 0,
+        );
+        if (!positive.content.startsWith('PASS ')) return positive;
+        final cases = actions == '[]'
+            ? <String, List>{}
+            : _negativeCases(input, title);
+        final reports = [positive.content];
+        final bindings = [_UiReplay.capture(title)];
+        for (final entry in cases.entries) {
+          c.checkActive();
+          final scenario = _actionScript(entry.value, true);
+          final outcome = await webView(
+            render(scenario, negative: true),
+            width,
+          );
+          c.checkActive();
+          final report = _browserReport(
+            outcome,
+            android: true,
+            expected: entry.value.length,
+          );
+          if (!report.content.startsWith('PASS ')) {
+            return ToolResult(
+              'FAIL Android WebView negative case ${entry.key}: ${report.content}',
+            );
+          }
+          bindings.add(_UiReplay.capture(outcome));
+          reports.add('PASS negative case ${entry.key}');
+        }
+        final hasInput = (input['actions'] as List? ?? []).any(
+          (a) => a['op'] == 'fill',
+        );
+        final needsNegative =
+            hasInput &&
+            cases.isEmpty &&
+            RegExp(
+              r'неверн|некорректн|неправильн|валидаци|пусто[ей]|invalid input|validation|wrong input|empty field',
+              caseSensitive: false,
+            ).hasMatch(c.uiTask);
+        if (cases.isEmpty && hasInput) {
+          reports.add(
+            'Invalid input unverified. For custom validation supply invalidActions with the original actions.',
+          );
+        }
+        final memory = c.webReview?._memory;
+        if (memory != null) {
+          await memory.load();
+          c.checkActive();
+          final recipe = <String, dynamic>{
+            'page': page.path,
+            'width': width,
+            'selectors': selectors,
+            'actions': jsonDecode(actions),
+            'bindings': bindings,
+            'negative': cases.values
+                .map((steps) => jsonDecode(_actionScript(steps, true)))
+                .toList(),
+          };
+          final saved = memory.pending(page.path);
+          for (var index = 0; index < saved.length; index++) {
+            final prior = saved[index];
+            if (jsonEncode(prior) == jsonEncode(recipe)) continue;
+            final replay = _UiReplay(prior);
+            final viewport = prior['width'] as int;
+            final scenarios = [
+              prior['actions'] as List,
+              ...(prior['negative'] as List).cast<List>(),
+            ];
+            for (var i = 0; i < scenarios.length; i++) {
+              c.checkActive();
+              final steps = scenarios[i];
+              final source = render(
+                _actionScript(steps, true),
+                negative: i > 0,
+                viewport: viewport,
+                expectedSelectors: prior['selectors'] as List,
+                anchors: replay.hints(i),
+              );
+              final outcome = await webView(source, viewport);
+              c.checkActive();
+              final result = _browserReport(
+                outcome,
+                android: true,
+                expected: steps.length,
+              );
+              if (!result.content.startsWith('PASS ')) {
+                final locator = result.content.contains('locator:');
+                final kind = i == 0 ? 'positive' : 'negative $i';
+                // Give a small model the sequence, without copying typed values.
+                final trace = steps.map(
+                  (step) => [step['op'], step['selector']],
+                );
+                return ToolResult(
+                  'FAIL Android WebView regression ${index + 1} ($kind, ${viewport}px). '
+                  '${locator ? "UI target uncertain. Inspect the DOM before changing behavior. Do not remove assertions." : "Check the behavior, layout and JS errors. Keep the original assertion."} ${result.content}\n'
+                  'Actions (data only): ${jsonEncode(trace.toList())}',
+                );
+              }
+              final before = replay.moves;
+              replay.accept(steps, outcome);
+              if (replay.moves > before) {
+                // A fallback match is provisional until the exact new
+                // locator works on a clean page without repair hints.
+                final updated = replay.scenarios.last;
+                final fresh = render(
+                  _actionScript(updated, true),
+                  negative: i > 0,
+                  viewport: viewport,
+                  expectedSelectors: prior['selectors'] as List,
+                );
+                c.checkActive();
+                final confirmation = await webView(fresh, viewport);
+                c.checkActive();
+                final checked = _browserReport(
+                  confirmation,
+                  android: true,
+                  expected: updated.length,
+                );
+                if (!checked.content.startsWith('PASS ') ||
+                    jsonEncode(_UiReplay.capture(confirmation)) !=
+                        jsonEncode(replay.bindings.last)) {
+                  return ToolResult(
+                    'FAIL Android WebView locator: replacement unstable in scenario ${index + 1}. '
+                    'Original preserved. Inspect the DOM. ${checked.content}',
+                  );
+                }
+              }
+            }
+            if (replay.moves > 0 || !prior.containsKey('bindings')) {
+              final status = await memory.save(
+                replay.updated,
+                replacing: prior,
+              );
+              if (replay.moves > 0) {
+                reports.add(
+                  'UI adapted: ${replay.moves} locator(s), assertions passed. $status',
+                );
+              }
+            }
+          }
+          memory.verified(page.path);
+          if (saved.isNotEmpty) {
+            reports.add('PASS ${saved.length} saved scenarios.');
+          }
+          if (actions != '[]' && !needsNegative) {
+            reports.add(await memory.save(recipe));
+          } else if (memory.unavailable) {
+            reports.add('Previous checks unavailable.');
+          }
+        }
+        return ToolResult(
+          reports.join('\n'),
+          metadata: {
+            ...positive.metadata,
+            if (needsNegative) 'needsInteraction': true,
+          },
+        );
       }
+      final wrapper = await File(
+        '${dir.path}/test.html',
+      ).writeAsString(render(actions));
       final chrome = Platform.isMacOS
           ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
           : Platform.isWindows
@@ -305,18 +547,48 @@ addEventListener('load',()=>{
   },
 );
 
-ToolResult _browserReport(String title, {bool android = false}) {
+ToolResult _browserReport(
+  String title, {
+  bool android = false,
+  int expected = 0,
+  String task = '',
+}) {
   final result = jsonDecode(title);
   if (result is! Map ||
       result['missing'] is! List ||
       result['errors'] is! List) {
     throw const ToolFailure('Invalid browser result.');
   }
+  result.remove('badCases');
+  result.remove('found');
+  result.remove('moved');
+  if (result['controls'] is List) {
+    final terms = RegExp(
+      r'[a-zа-яё0-9]{3,}',
+      caseSensitive: false,
+    ).allMatches(task.toLowerCase()).take(80).map((m) => m[0]!).toSet();
+    final controls = (result['controls'] as List)
+        .whereType<String>()
+        .take(20)
+        .toList();
+    int score(String s) => terms.where(s.toLowerCase().contains).length;
+    controls.sort((a, b) => score(b).compareTo(score(a)));
+    result['controls'] = controls.take(8).toList();
+    title = jsonEncode(result);
+  }
   final ok =
       result['missing'].isEmpty &&
       result['errors'].isEmpty &&
-      result['overflow'] == false;
+      result['overflow'] == false &&
+      (expected == 0 || result['passed'] == expected);
+  final interactive =
+      android &&
+      expected == 0 &&
+      result['controls'] is List &&
+      (result['controls'] as List).isNotEmpty;
   return ToolResult(
-    '${ok ? "PASS" : "FAIL"} ${android ? "Android WebView " : ""}$title',
+    '${ok ? "PASS" : "FAIL"} ${android ? "Android WebView " : ""}$title'
+    '${interactive ? " Load only. Use actions to verify the intended interaction and its outcome." : ""}',
+    metadata: {if (interactive) 'needsInteraction': true},
   );
 }

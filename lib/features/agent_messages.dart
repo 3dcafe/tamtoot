@@ -197,6 +197,7 @@ class _EntryView extends StatelessWidget {
           children: [
             for (final block in entry.blocks)
               switch (block.kind) {
+                'tool' when block.text == 'check_ui' => AgentWebStatus(block: block),
                 'tool' => _ToolBlock(block: block),
                 'reasoning' => _ReasoningBlock(text: block.text),
                 _ => MarkdownBody(

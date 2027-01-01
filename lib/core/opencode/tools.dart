@@ -23,6 +23,10 @@ part 'agent_tools.dart';
 part 'read_page.dart';
 part 'code_graph.dart';
 part 'continuity.dart';
+part 'android_web_review.dart';
+part 'ui_actions.dart';
+part 'ui_memory.dart';
+part 'ui_replay.dart';
 part 'graph_navigation.dart';
 part 'graph_rename.dart';
 part 'web_resource.dart';
@@ -52,7 +56,9 @@ part 'lsp_client.dart';
 /// FileAccess boundary, minus its interactive approvals).
 
 class ToolFailure implements Exception {
-  const ToolFailure(this.message, {this.needsFreshRead = false});
+  const ToolFailure(this.message, {this.needsFreshRead = false, this.readOffset});
+  // A hint for a read only. Never use a guessed position for a mutation.
+  final int? readOffset;
   final bool needsFreshRead;
   final String message;
   @override
@@ -65,6 +71,8 @@ class ToolContext {
     required this.sessionId,
     required this.callId,
     this.outputLimit = maxToolOutputChars,
+    this.uiTask = '',
+    this.webReview,
     this.createOnly = false,
     this.preserveExisting = false,
     this.lastRead,
@@ -74,6 +82,8 @@ class ToolContext {
     this.onProcess,
   });
 
+  final String uiTask;
+  final AndroidWebReview? webReview;
   final int outputLimit;
   final bool createOnly;
   final bool preserveExisting;
@@ -596,6 +606,9 @@ Future<String> _fileCheck(ToolContext context, String path, List<int> raw) async
   } on ToolFailure {
     rethrow;
   } catch (_) {
+    if (_hostAndroid && (lower.endsWith('.dart') || lower.endsWith('.json'))) {
+      return 'Syntax check unavailable. Do not claim validation.';
+    }
     return '';
   }
   return '';
@@ -661,7 +674,12 @@ Future<ToolResult> _finishMutation(
   final raw = await File(context.resolve(path).absolute).readAsBytes();
   final check = await _fileCheck(context, path, raw);
   return ToolResult(
-    check.isEmpty ? message : '$message\n\n$check',
+    check.isNotEmpty ? '$message\n\n$check'
+        : _hostAndroid && path.toLowerCase().endsWith('.dart')
+        ? '$message\nDart syntax checked only. App behavior is unverified.'
+        : _hostAndroid && path.toLowerCase().endsWith('.json')
+        ? '$message\nJSON parsed. Schema not checked.'
+        : message,
     metadata: {
       ...metadata,
       'readWindow': _windowOf(raw),
@@ -992,6 +1010,7 @@ Tool _editLines() => Tool(
       throw ToolFailure(
         'File $path has ${lines.length} lines. Read it and edit a range inside 1–${lines.length}.',
         needsFreshRead: true,
+        readOffset: math.max(1, lines.length - 40),
       );
     }
     if (window == null || start < window.start || end > window.end) {
@@ -1474,6 +1493,28 @@ int _countBefore(List<int> positions, int offset) {
   );
 }
 
+int _lineAt(String text, int offset) =>
+    1 + '\n'.allMatches(text, 0).takeWhile((m) => m.start < offset).length;
+
+// One unchanged, distinctive line can locate a stale multi-line edit.
+// Bound the search even for large generated patches on mobile.
+int? _nearMissOffset(String source, String oldString) {
+  final candidates = const LineSplitter()
+      .convert(oldString.substring(0, math.min(4096, oldString.length)))
+      .map((line) => line.trim())
+      .where((line) => line.length >= 8 && line.length <= 240)
+      .toSet()
+      .toList()
+    ..sort((a, b) => b.length.compareTo(a.length));
+  for (final anchor in candidates.take(3)) {
+    final at = source.indexOf(anchor);
+    if (at >= 0 && source.indexOf(anchor, at + 1) == -1) {
+      return math.max(1, _lineAt(source, at) - 12);
+    }
+  }
+  return null;
+}
+
 Tool _edit() => Tool(
   name: 'edit',
   description:
@@ -1563,16 +1604,14 @@ Tool _edit() => Tool(
 
     final replacements = matches.length;
     if (replacements == 0) {
-      final visible = source.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-      final preview = visible.length > 4000
-          ? '${visible.substring(0, 4000)}\n[File truncated]'
-          : visible;
+      final offset = _nearMissOffset(source, oldString) ?? context.lastRead?.start ?? 1;
       throw ToolFailure(
         'Could not find oldString in $path. It must match exactly, including '
         'whitespace and indentation. Use a short unique fragment from read, '
         'without line numbers, or edit_lines after read. Do not repeat the failed match.\n'
-        'Current contents of $path:\n$preview',
+        'Read near line $offset and verify the target before retrying.',
         needsFreshRead: true,
+        readOffset: offset,
       );
     }
     if (replaceAll && oldString.trim().length < 8) {
@@ -1583,8 +1622,9 @@ Tool _edit() => Tool(
     if (replacements > 1 && !replaceAll) {
       throw ToolFailure(
         'Found $replacements matches for oldString, but expected exactly '
-        'one. Add more surrounding context to make oldString unique, or set '
-        'replaceAll to true to replace every occurrence.',
+        'one. Candidate lines: ${matches.take(5).map((m) => _lineAt(source, m.start)).join(', ')}. '
+        'Read the intended location and include unique surrounding text. '
+        'Only use replaceAll if every match must change.',
       );
     }
     var replaced = source;

@@ -74,7 +74,9 @@ AgentEntry parseAgentEntry(Map<String, dynamic> message, int? previousReplyMs) {
             kind: 'tool',
             text: '${part['tool'] ?? 'tool'}',
             status: status.isEmpty ? null : status,
-            detail: _summarizeInput(input),
+            detail: part['tool'] == 'check_ui' && input is Map
+                ? '${input['path'] ?? 'index.html'}'
+                : _summarizeInput(input),
             output: (output ?? error) as String?,
           ));
         case 'step-start' || 'step-finish' || 'snapshot':
