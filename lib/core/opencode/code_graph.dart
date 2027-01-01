@@ -40,7 +40,7 @@ Stream<String> get codeGraphChanges => _graphChanges.stream;
 typedef EditorCall = ({String caller,String target,String path,int line,int column});
 
 bool supportsCallHints(String path) => _ProjectIndex.extensions.hasMatch(path);
-bool _editorQuery(String op) => op == 'lenses' || op == 'navigate' || op == 'rename';
+bool _editorQuery(String op) => op == 'lenses' || op == 'navigate' || op == 'hierarchy' || op == 'rename';
 
 // Saves also reach the worker on platforms without recursive file watches.
 void notifyGraphSave(Uri uri) {
@@ -728,8 +728,8 @@ class _ProjectIndex {
     final unit = units[path];
     if (unit == null) return '[]';
     final rows = <List<Object>>[];
-    final location = RegExp(r'^(.+?):(\d+)(?::(\d+) \[LSP\])?$');
-    final seen = <(int,String,String,String)>{};
+    final sites = _CallSites(this);
+    final seen = <(int, String, String, int, int)>{};
     for (final d in unit.declarations.entries) {
       final name = d.value;
       if (!unit.functions.contains(name)) continue;
@@ -739,15 +739,13 @@ class _ProjectIndex {
       if (links == null) continue;
       for (final edge in links) {
         if (edge.kind != 'calls' || edge.to != key) continue;
-        final match = location.firstMatch(edge.location);
-        if (match == null) continue;
-        final caller = match[1]!;
-        if (!units.containsKey(caller) || caller.startsWith('package:') ||
-            !seen.add((line,name,edge.from,edge.location))) {
-          continue;
+        for (final site in sites.forEdge(edge)) {
+          final caller = site.path, row = site.line, column = site.column;
+          final from = site.caller;
+          if (seen.add((line, name, caller, row, column))) {
+            rows.add([line, from, name, caller, row, column]);
+          }
         }
-        rows.add([line,_bare(edge.from),name,caller,int.parse(match[2]!)-1,
-          (int.tryParse(match[3] ?? '') ?? 1)-1]);
       }
     }
     return jsonEncode(rows);
@@ -783,6 +781,7 @@ class _ProjectIndex {
     }
     if (lsp.needsLink) _link();
     if (op == 'lenses') return _callHints(symbol);
+    if (op == 'hierarchy') return (navigation ??= _NavigationIndex(this)).hierarchy(symbol);
     if (op == 'navigate') return (navigation ??= _NavigationIndex(this)).lookup(symbol);
     if (op == 'rename') {
       try {
@@ -822,7 +821,7 @@ class _ProjectIndex {
     void addRef(String location) {
       if (refs.length < 60) refs.add(location);
       final path = location.substring(0, location.lastIndexOf(':'));
-      if (RegExp(r'(^|/)(test|tests)/|_test\.|\.spec\.|\.test\.').hasMatch(path)) {
+      if (isTestSource(path)) {
         tests.add(path);
       }
     }

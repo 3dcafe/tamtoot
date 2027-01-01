@@ -80,7 +80,7 @@ class _DartSemantics {
     try {
       final disk = cache ??= _SemanticCache(index.cache,'dart');
       final libs = _Libraries(index.units,index.package,index.packageAliases);
-      final signature = _fingerprint(['analyzer-13.0.0-symbol-targets',config,canonicalRoot,
+      final signature = _fingerprint(['analyzer-13.0.0-invocation-lines',config,canonicalRoot,
         sdk,File('$sdk/version').readAsStringSync(),_duplicateNames(libs,(p)=>p.endsWith('.dart')),
         for (final k in (index.packageAliases.keys.toList()..sort())) [k,index.packageAliases[k]],
       ]);
@@ -364,7 +364,8 @@ class _SemanticVisitor extends RecursiveAstVisitor<void> {
   void call(ast.Expression node, el.Element? element, types.DartType? receiver) {
     final target = element is el.ExecutableElement ? key(element) : null;
     if (target == null) file.unknown++;
-    edge(node,target,'calls');
+    // A chained invocation may start several lines above its method name.
+    edge(node is ast.MethodInvocation ? node.methodName : node, target, 'calls');
     detail(node,'$owner -> ${target ?? "unresolved"} '
         '[receiver ${display(receiver)}, result ${display(node.staticType)}]',target);
   }

@@ -40,6 +40,186 @@ class _IdeShellState extends ConsumerState<IdeShell> {
   late IdeSession session;
   VoidCallback? _stopFileDrops;
   int _sidebar = 0;
+  bool get _android => defaultTargetPlatform == TargetPlatform.android;
+  bool? _sideOpen;
+  bool _toolsOpen = false;
+  bool get _narrow => MediaQuery.sizeOf(context).width < 700;
+  bool get _sideVisible =>
+      !_android ||
+      ((_sideOpen ?? !_narrow) &&
+          !(_narrow && _toolsOpen) &&
+          !session.layout.hidden.contains('explorer'));
+
+  void _switchSide(int tab) {
+    final show = !_sideVisible || _sidebar != tab;
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (show && session.layout.hidden.contains('explorer')) {
+      session.run('view.solutionExplorer');
+    }
+    setState(() {
+      _sidebar = tab;
+      _sideOpen = show;
+      if (_narrow && show) _toolsOpen = false;
+    });
+  }
+
+  Future<void> _mobileCommand(String id) async {
+    if (id == 'view.solutionExplorer') {
+      _switchSide(0);
+      return;
+    }
+    final panel = id.split('.').last;
+    if (id.startsWith('view.') &&
+        const ['output', 'terminal', 'problems', 'debug'].contains(panel)) {
+      if (session.layout.hidden.contains(panel)) await session.run(id);
+      if (!mounted) return;
+      setState(() {
+        _toolsOpen = true;
+        if (_narrow) _sideOpen = false;
+      });
+      await session.run('layout.activate', MapEntry('tools', panel));
+      return;
+    }
+    if (id == 'layout.reset') {
+      setState(() {
+        _sideOpen = null;
+        _toolsOpen = false;
+      });
+    }
+    await session.run(id);
+  }
+
+  Widget _mobileBar() {
+    final ru = Localizations.localeOf(context).languageCode == 'ru';
+    Widget toggle(
+      String title,
+      IconData icon,
+      bool selected,
+      VoidCallback tap,
+    ) => IconButton(
+      tooltip: title,
+      isSelected: selected,
+      color: selected ? color('accent') : color('muted'),
+      icon: Icon(icon, size: 20),
+      onPressed: tap,
+    );
+    return Material(
+      color: color('panel'),
+      child: SizedBox(
+        height: 48,
+        child: Row(
+          children: [
+            MenuAnchor(
+              builder: (_, controller, _) => IconButton(
+                tooltip: ru ? 'Меню' : 'Menu',
+                icon: const Icon(Icons.menu),
+                onPressed: () =>
+                    controller.isOpen ? controller.close() : controller.open(),
+              ),
+              menuChildren: [
+                for (final group in _menuEntries)
+                  SubmenuButton(
+                    menuChildren: [
+                      for (final id in group.value)
+                        if (id == '—')
+                          const Divider(height: 1)
+                        else if (session.commands.isVisible(id))
+                          MenuItemButton(
+                            onPressed: session.commands.isEnabled(id)
+                                ? () => _mobileCommand(id)
+                                : null,
+                            child: Text(
+                              session.commands.commands
+                                      .where((c) => c.id == id)
+                                      .firstOrNull
+                                      ?.title ??
+                                  id,
+                            ),
+                          ),
+                    ],
+                    child: Text(group.key),
+                  ),
+                FutureBuilder<String>(
+                  future: _appVersion,
+                  builder: (_, v) => Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(
+                      'Tamtoot  ${v.data ?? "…"}',
+                      style: Theme.of(context).textTheme.labelSmall,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            Expanded(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                primary: false,
+                child: Row(
+                  children: [
+                    toggle(
+                      ru ? 'Панель проекта' : 'Project panel',
+                      Icons.folder_outlined,
+                      _sideVisible && _sidebar != 2,
+                      () => _switchSide(_sidebar == 2 ? 0 : _sidebar),
+                    ),
+                    toggle(
+                      ru ? 'Агент' : 'Agent',
+                      Icons.smart_toy_outlined,
+                      _sideVisible && _sidebar == 2,
+                      () => _switchSide(2),
+                    ),
+                    toggle(
+                      ru ? 'Нижняя панель' : 'Bottom panel',
+                      Icons.web_asset_outlined,
+                      _toolsOpen,
+                      () {
+                        FocusManager.instance.primaryFocus?.unfocus();
+                        if (!_toolsOpen &&
+                            [
+                              'output',
+                              'terminal',
+                              'problems',
+                              'debug',
+                            ].every(session.layout.hidden.contains)) {
+                          session.run('view.output');
+                        }
+                        setState(() {
+                          _toolsOpen = !_toolsOpen;
+                          if (_toolsOpen && _narrow) _sideOpen = false;
+                        });
+                      },
+                    ),
+                    action(Icons.save_outlined, 'Save', 'file.save'),
+                    action(Icons.undo, 'Undo', 'editor.undo'),
+                    action(Icons.redo, 'Redo', 'editor.redo'),
+                    action(Icons.search, 'Commands', 'view.commands'),
+                    action(Icons.note_add_outlined, 'New document', 'file.new'),
+                    action(Icons.folder_open, 'Open file', 'file.open'),
+                    if (!kIsWeb)
+                      action(
+                        Icons.dns_outlined,
+                        'SSH connections',
+                        'ssh.connections',
+                      ),
+                    action(
+                      session.theme.dark
+                          ? Icons.light_mode_outlined
+                          : Icons.dark_mode_outlined,
+                      'Switch theme',
+                      'view.theme',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (!_narrow) Expanded(child: _pathBar()),
+          ],
+        ),
+      ),
+    );
+  }
+
   late final Future<String> _appVersion = _loadAppVersion();
 
   Future<String> _loadAppVersion() async {
@@ -136,31 +316,54 @@ class _IdeShellState extends ConsumerState<IdeShell> {
         return KeyEventResult.handled;
       },
       child: PopScope(
-        canPop: session.documents.active == null,
+        canPop:
+            session.documents.active == null &&
+            !(_android && (_toolsOpen || (_narrow && _sideVisible))),
         onPopInvokedWithResult: (didPop, _) {
-          if (!didPop) session.run('file.close');
+          if (didPop) return;
+          if (_android && _toolsOpen) {
+            setState(() => _toolsOpen = false);
+          } else if (_android && _narrow && _sideVisible) {
+            _switchSide(_sidebar);
+          } else {
+            session.run('file.close');
+          }
         },
         child: Scaffold(
           // Some tablet window managers report their whole caption area as a
           // safe inset even though Flutter already starts below it.
           body: Padding(
             padding: EdgeInsets.only(
+              left: _android ? systemPadding.left : 0,
+              right: _android ? systemPadding.right : 0,
               top: topPadding,
               bottom: systemPadding.bottom,
             ),
             child: Column(
               children: [
-                if (!_nativeMenu) _menu(),
-                _toolbar(),
+                if (_android)
+                  _mobileBar()
+                else ...[
+                  if (!_nativeMenu) _menu(),
+                  _toolbar(),
+                ],
                 Expanded(
                   child: DockView(
                     session: session,
                     node: session.layout.root,
+                    mobile: _android
+                        ? (
+                            side: _sideVisible,
+                            tools: _toolsOpen,
+                            narrow: _narrow,
+                          )
+                        : null,
                     documents: (_) => _documents(),
                     panel: _panel,
                   ),
                 ),
-                _status(),
+                if (!_android || MediaQuery.viewInsetsOf(context).bottom == 0)
+                  _status(),
               ],
             ),
           ),
@@ -544,114 +747,136 @@ class _IdeShellState extends ConsumerState<IdeShell> {
       color: color('editor'),
       child: Column(
         children: [
-          Container(
-            height: 38,
-            color: color('shell'),
-            child: Row(
-              children: [
-                if (active != null) ...[
-                  IconButton(
-                    key: const ValueKey('editor-back'),
-                    tooltip: 'Close editor',
-                    onPressed: () => session.run('file.close', active.id),
-                    icon: const Icon(Icons.arrow_back, size: 17),
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  const VerticalDivider(width: 1),
-                  if (session.canGoBack || session.canGoForward)
-                    for (final forward in [false,true])
+          if (!_android ||
+              active != null ||
+              session.documents.documents.isNotEmpty)
+            Container(
+              height: 38,
+              color: color('shell'),
+              child: Row(
+                children: [
+                  if (active != null) ...[
+                    if (!_android) ...[
                       IconButton(
-                        tooltip:forward ? 'Go forward' : 'Go back',
-                        visualDensity:VisualDensity.compact,
-                        icon:Icon(forward ? Icons.chevron_right : Icons.chevron_left,size:19),
-                        onPressed:(forward ? session.canGoForward : session.canGoBack)
-                            ? () => session.goHistory(forward:forward) : null,
+                        key: const ValueKey('editor-back'),
+                        tooltip: 'Close editor',
+                        onPressed: () => session.run('file.close', active.id),
+                        icon: const Icon(Icons.close, size: 17),
+                        visualDensity: VisualDensity.compact,
                       ),
-                ],
-                Expanded(
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    children: [
-                      for (final doc in session.documents.documents)
-                        Container(
-                          decoration: BoxDecoration(
-                            color: doc == active
-                                ? color('editor')
-                                : color('panel'),
-                            border: Border(
-                              top: BorderSide(
-                                width: 2,
-                                color: doc == active
-                                    ? color('accent')
-                                    : Colors.transparent,
+                      const VerticalDivider(width: 1),
+                    ],
+                    if (session.canGoBack || session.canGoForward)
+                      for (final forward in [false, true])
+                        IconButton(
+                          tooltip: forward ? 'Go forward' : 'Go back',
+                          visualDensity: VisualDensity.compact,
+                          icon: Icon(
+                            forward ? Icons.arrow_forward : Icons.arrow_back,
+                            size: 18,
+                          ),
+                          onPressed:
+                              (forward
+                                  ? session.canGoForward
+                                  : session.canGoBack)
+                              ? () => session.goHistory(forward: forward)
+                              : null,
+                        ),
+                  ],
+                  Expanded(
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      children: [
+                        for (final doc in session.documents.documents)
+                          Container(
+                            decoration: BoxDecoration(
+                              color: doc == active
+                                  ? color('editor')
+                                  : color('panel'),
+                              border: Border(
+                                top: BorderSide(
+                                  width: 2,
+                                  color: doc == active
+                                      ? color('accent')
+                                      : Colors.transparent,
+                                ),
+                                right: BorderSide(color: color('border')),
                               ),
-                              right: BorderSide(color: color('border')),
+                            ),
+                            child: Row(
+                              children: [
+                                InkWell(
+                                  onTap: () =>
+                                      session.run('document.activate', doc.id),
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      12,
+                                      8,
+                                      8,
+                                      8,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        if (!_android) ...[
+                                          Icon(
+                                            Icons.code,
+                                            size: 15,
+                                            color: color(
+                                              doc.name.endsWith('.cs')
+                                                  ? 'keyword'
+                                                  : 'type',
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                        ],
+                                        Text(
+                                          doc.name,
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                        if (doc.dirty)
+                                          Padding(
+                                            padding: const EdgeInsets.only(
+                                              left: 8,
+                                            ),
+                                            child: Icon(
+                                              Icons.circle,
+                                              size: 6,
+                                              color: color('accent'),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                if (!_android || active == doc)
+                                  IconButton(
+                                    tooltip: 'Close ${doc.name}',
+                                    onPressed: () =>
+                                        session.run('file.close', doc.id),
+                                    icon: const Icon(Icons.close, size: 14),
+                                    constraints: const BoxConstraints(
+                                      minWidth: 32,
+                                      minHeight: 32,
+                                    ),
+                                    padding: EdgeInsets.zero,
+                                  ),
+                              ],
                             ),
                           ),
-                          child: Row(
-                            children: [
-                              InkWell(
-                                onTap: () =>
-                                    session.run('document.activate', doc.id),
-                                child: Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    12,
-                                    8,
-                                    8,
-                                    8,
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        Icons.code,
-                                        size: 15,
-                                        color: color(
-                                          doc.name.endsWith('.cs')
-                                              ? 'keyword'
-                                              : 'type',
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Text(
-                                        doc.name,
-                                        style: const TextStyle(fontSize: 12),
-                                      ),
-                                      if (doc.dirty)
-                                        Padding(
-                                          padding: const EdgeInsets.only(
-                                            left: 8,
-                                          ),
-                                          child: Icon(
-                                            Icons.circle,
-                                            size: 6,
-                                            color: color('accent'),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: 'Close ${doc.name}',
-                                onPressed: () =>
-                                    session.run('file.close', doc.id),
-                                icon: const Icon(Icons.close, size: 14),
-                                constraints: const BoxConstraints(
-                                  minWidth: 32,
-                                  minHeight: 32,
-                                ),
-                                padding: EdgeInsets.zero,
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-          if (session.findVisible) _findBar(),
+          if (session.findVisible)
+            _android
+                ? SingleChildScrollView(
+                    primary: false,
+                    scrollDirection: Axis.horizontal,
+                    child: _findBar(),
+                  )
+                : _findBar(),
           Expanded(
             child: AngularPreview(
               target: session.launchTarget,
@@ -696,14 +921,14 @@ class _IdeShellState extends ConsumerState<IdeShell> {
   }
 
   Widget _findBar() => Padding(
-    padding: const EdgeInsets.all(8),
+    padding: EdgeInsets.all(_android ? 3 : 8),
     child: Wrap(
       spacing: 8,
       runSpacing: 8,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         SizedBox(
-          width: 190,
+          width: _android ? 145 : 190,
           child: TextField(
             controller: _find,
             decoration: const InputDecoration(
@@ -748,26 +973,30 @@ class _IdeShellState extends ConsumerState<IdeShell> {
         color: color('panel'),
         child: Column(
           children: [
-            SizedBox(
-              height: 34,
-              child: Row(
-                children: [
-                  const SizedBox(width: 12),
-                  const Text('Output', style: TextStyle(fontSize: 12)),
-                  const Spacer(),
-                  TextButton.icon(
-                    key: const ValueKey('output-clear'),
-                    label: const Text('Clear'),
-                    style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                    onPressed: session.output.isEmpty
-                        ? null
-                        : session.clearOutput,
-                    icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-                  ),
-                ],
+            if (!_android) ...[
+              SizedBox(
+                height: 34,
+                child: Row(
+                  children: [
+                    const SizedBox(width: 12),
+                    const Text('Output', style: TextStyle(fontSize: 12)),
+                    const Spacer(),
+                    TextButton.icon(
+                      key: const ValueKey('output-clear'),
+                      label: const Text('Clear'),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: session.output.isEmpty
+                          ? null
+                          : session.clearOutput,
+                      icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            const Divider(height: 1),
+              const Divider(height: 1),
+            ],
             Expanded(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.all(12),
@@ -838,13 +1067,15 @@ class _IdeShellState extends ConsumerState<IdeShell> {
     return Semantics(
       selected: selected,
       child: Container(
-        height: 36,
+        height: _android ? 42 : 36,
         decoration: BoxDecoration(
-          color: selected ? accent.withValues(alpha: 0.14) : Colors.transparent,
+          color: selected && !_android
+              ? accent.withValues(alpha: 0.14)
+              : Colors.transparent,
           border: Border(
             bottom: BorderSide(
               color: selected ? accent : Colors.transparent,
-              width: 3,
+              width: _android ? 2 : 3,
             ),
           ),
         ),
@@ -853,16 +1084,30 @@ class _IdeShellState extends ConsumerState<IdeShell> {
           style: TextButton.styleFrom(
             shape: const RoundedRectangleBorder(),
             foregroundColor: selected ? accent : color('muted'),
-            padding: const EdgeInsets.symmetric(horizontal: 14),
+            minimumSize: _android ? const Size(44, 40) : null,
+            padding: EdgeInsets.symmetric(horizontal: _android ? 6 : 14),
           ),
           onPressed: () => setState(() => _sidebar = index),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
-            ),
-          ),
+          child: _android
+              ? Tooltip(
+                  message: label,
+                  child: Icon(
+                    const [
+                      Icons.folder_outlined,
+                      Icons.account_tree_outlined,
+                      Icons.smart_toy_outlined,
+                      Icons.http,
+                    ][index],
+                    size: 20,
+                  ),
+                )
+              : Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+                  ),
+                ),
         ),
       ),
     );
@@ -873,7 +1118,7 @@ class _IdeShellState extends ConsumerState<IdeShell> {
     child: Column(
       children: [
         Container(
-          height: 36,
+          height: _android ? 42 : 36,
           decoration: BoxDecoration(
             border: Border(bottom: BorderSide(color: color('border'))),
           ),
@@ -949,7 +1194,7 @@ class _IdeShellState extends ConsumerState<IdeShell> {
                   key: ValueKey('git-panel-${session.workspaceRoot}'),
                   session: session,
                   embedded: true,
-                  visible: _sidebar == 1,
+                  visible: _sidebar == 1 && _sideVisible,
                 )
               else if (session.workspaceRoot != null)
                 Center(
@@ -992,7 +1237,7 @@ class _IdeShellState extends ConsumerState<IdeShell> {
               AgentPanel(
                 key: ValueKey('agent-panel-${session.workspaceRoot}'),
                 session: session,
-                visible: _sidebar == 2,
+                visible: _sidebar == 2 && _sideVisible,
               ),
               RequestsPanel(
                 key: ValueKey('requests-panel-${session.workspaceRoot}'),
@@ -1217,6 +1462,9 @@ class _IdeShellState extends ConsumerState<IdeShell> {
           child: InkWell(
             onTap: () {
               _dismissKeyboard();
+              if (_android && _narrow && !directory) {
+                setState(() => _sideOpen = false);
+              }
               onTap();
             },
             child: Padding(
@@ -1287,8 +1535,8 @@ class _IdeShellState extends ConsumerState<IdeShell> {
     final editor = session.documents.active?.editor;
     final point = editor?.buffer.positionAt(editor.selection.extent);
     return Container(
-      height: 28,
-      margin: const EdgeInsets.only(top: 6),
+      height: _android ? 22 : 28,
+      margin: EdgeInsets.only(top: _android ? 0 : 6),
       padding: const EdgeInsets.symmetric(horizontal: 12),
       color: color('selection'),
       child: Row(
@@ -1310,7 +1558,9 @@ class _IdeShellState extends ConsumerState<IdeShell> {
           ),
           if (point != null)
             Text(
-              'Ln ${point.line + 1}, Col ${point.column + 1}   |   ${editor!.readOnly ? 'READ ONLY' : 'UTF-8'}   |   ${session.languages.forPath(session.documents.active!.name)?.name ?? 'Plain text'}',
+              _android && _narrow
+                  ? '${point.line + 1}:${point.column + 1}${editor!.readOnly ? " · RO" : ""}'
+                  : 'Ln ${point.line + 1}, Col ${point.column + 1}   |   ${editor!.readOnly ? 'READ ONLY' : 'UTF-8'}   |   ${session.languages.forPath(session.documents.active!.name)?.name ?? 'Plain text'}',
               style: const TextStyle(fontSize: 11),
             ),
         ],

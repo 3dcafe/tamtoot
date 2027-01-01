@@ -51,7 +51,9 @@ class _ConversationView extends ConsumerWidget {
           key: PageStorageKey((thread.api.projectRoot, thread.id)),
           keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           controller: scroll,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          padding: defaultTargetPlatform == TargetPlatform.android
+              ? const EdgeInsets.symmetric(horizontal: 8, vertical: 4)
+              : const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           itemCount: state.count,
           itemBuilder: (_, index) => Consumer(
             builder: (_, ref, _) {
@@ -180,24 +182,34 @@ class _EntryView extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isUser = entry.role == 'user';
+    final mobile = defaultTargetPlatform == TargetPlatform.android;
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: EdgeInsets.all(isUser ? 10 : 4),
+        margin: EdgeInsets.symmetric(vertical: mobile ? 2 : 4),
+        padding: mobile
+            ? EdgeInsets.symmetric(
+                horizontal: isUser ? 10 : 4,
+                vertical: isUser ? 6 : 3,
+              )
+            : EdgeInsets.all(isUser ? 10 : 4),
         constraints: const BoxConstraints(maxWidth: 560),
         decoration: BoxDecoration(
           color: isUser
-              ? theme.colorScheme.primaryContainer
+              ? mobile
+                    ? theme.colorScheme.primaryContainer.withValues(alpha: .55)
+                    : theme.colorScheme.primaryContainer
               : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(mobile ? 14 : 8),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             for (final block in entry.blocks)
               switch (block.kind) {
-                'tool' when block.text == 'check_ui' => AgentWebStatus(block: block),
+                'tool' when block.text == 'check_ui' => AgentWebStatus(
+                  block: block,
+                ),
                 'tool' => _ToolBlock(block: block),
                 'reasoning' => _ReasoningBlock(text: block.text),
                 _ => MarkdownBody(

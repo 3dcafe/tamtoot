@@ -79,13 +79,17 @@ class IdeSession {
     await _navigate(target,forward:forward);
   }
 
-  Future<void> jumpToSource(Uri uri,int line,int column,{String? identifier}) =>
-      _navigate((uri,line,column),identifier:identifier);
+  Future<void> jumpToSource(Uri uri,int line,int column,{String? identifier,int? fromLine}) =>
+      _navigate((uri,line,column),identifier:identifier,fromLine:fromLine);
 
-  Future<void> _navigate((Uri,int,int) target,{bool? forward,String? identifier}) async {
+  Future<void> _navigate((Uri,int,int) target,{bool? forward,String? identifier,int? fromLine}) async {
     if (_jumping) return;
     final (uri,line,column) = target;
-    final origin = _position();
+    // A hint can be tapped without moving the caret to the declaration.
+    final caret = _position();
+    final origin = caret != null && fromLine != null && caret.$2 != fromLine
+        ? (caret.$1, fromLine, 0)
+        : caret;
     final stack = forward == true ? _forward : _back;
     _jumping = true;
     try {

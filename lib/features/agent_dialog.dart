@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -401,10 +402,18 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
     final finished = previous?.running == true && !next.running;
     final entries = next.entries;
     if (next.running && _nextAction != null) setState(() => _nextAction = null);
-    if (finished && _mode == AgentMode.agent && entries.isNotEmpty &&
-        entries.last.role == 'assistant' && !entries.last.diagnostic) {
-      setState(() => _nextAction = (thread:thread, lastId:entries.last.id,
-          revision:widget.session.agentCatalogRevision));
+    if (finished &&
+        _mode == AgentMode.agent &&
+        entries.isNotEmpty &&
+        entries.last.role == 'assistant' &&
+        !entries.last.diagnostic) {
+      setState(
+        () => _nextAction = (
+          thread: thread,
+          lastId: entries.last.id,
+          revision: widget.session.agentCatalogRevision,
+        ),
+      );
     }
     var refreshFiles = false;
     for (final entry in next.updated) {
@@ -763,6 +772,8 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final mobile = defaultTargetPlatform == TargetPlatform.android;
+    final ru = Localizations.localeOf(context).languageCode == "ru";
     final locked =
         _busy || _starting || _switching || _stopping || _api == null;
     final editor = widget.session.documents.active?.editor;
@@ -800,7 +811,7 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
         if (next != null) unawaited(_onTimeline(thread, before?.value, next));
       });
     }
-    return Column(
+    final conversation = Column(
       children: [
         Padding(
           padding: const EdgeInsets.only(left: 12, right: 4),
@@ -849,24 +860,75 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
                   ),
                 ),
               ),
-              DropdownButton<AgentMode>(
-                underline: const SizedBox.shrink(),
-                value: _mode,
-                items: const [
-                  DropdownMenuItem(
-                    value: AgentMode.agent,
-                    child: Text('Agent'),
+              if (mobile)
+                PopupMenuButton<AgentMode>(
+                  enabled: !_busy,
+                  tooltip: _mode == AgentMode.agent ? 'Agent' : 'Chat',
+                  initialValue: _mode,
+                  onSelected: (mode) => setState(() => _mode = mode),
+                  itemBuilder: (_) => [
+                    for (final mode in [AgentMode.agent, AgentMode.chat])
+                      CheckedPopupMenuItem(
+                        value: mode,
+                        checked: _mode == mode,
+                        child: Text(mode == AgentMode.agent ? 'Agent' : 'Chat'),
+                      ),
+                  ],
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 12,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          _mode == AgentMode.agent
+                              ? Icons.auto_awesome_outlined
+                              : Icons.chat_bubble_outline,
+                          size: 16,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          _mode == AgentMode.agent ? 'Agent' : 'Chat',
+                          style: theme.textTheme.labelMedium,
+                        ),
+                      ],
+                    ),
                   ),
-                  DropdownMenuItem(value: AgentMode.chat, child: Text('Chat')),
-                ],
-                onChanged: _busy
-                    ? null
-                    : (value) => setState(() => _mode = value!),
-              ),
+                )
+              else
+                DropdownButton<AgentMode>(
+                  underline: const SizedBox.shrink(),
+                  value: _mode,
+                  items: const [
+                    DropdownMenuItem(
+                      value: AgentMode.agent,
+                      child: Text('Agent'),
+                    ),
+                    DropdownMenuItem(
+                      value: AgentMode.chat,
+                      child: Text('Chat'),
+                    ),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (value) => setState(() => _mode = value!),
+                ),
               PopupMenuButton<String>(
                 tooltip: 'Session actions',
                 onSelected: (action) {
                   switch (action) {
+                    case 'checkpoint':
+                      if (api != null && id != null && !_busy) {
+                        showAgentCheckpoints(
+                          context,
+                          widget.session,
+                          api,
+                          id,
+                        ).then((_) {
+                          if (mounted) setState(() {});
+                        });
+                      }
                     case 'web-checks':
                       if (thread != null) showAgentWebChecks(context, thread);
                     case 'files':
@@ -885,15 +947,36 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
                   }
                 },
                 itemBuilder: (_) => [
+                  if (mobile &&
+                      api != null &&
+                      id != null &&
+                      !_busy &&
+                      api.checkpoints(id).isNotEmpty)
+                    PopupMenuItem(
+                      value: 'checkpoint',
+                      child: Text(
+                        ru
+                            ? 'Восстановить контрольную точку'
+                            : 'Restore checkpoint',
+                      ),
+                    ),
                   if (thread != null)
                     PopupMenuItem(
                       value: 'web-checks',
-                      child: Row(children: [
-                        const Icon(Icons.fact_check_outlined, size: 20),
-                        const SizedBox(width: 10),
-                        Flexible(child: Text(Localizations.localeOf(context).languageCode == 'ru'
-                            ? 'Проверки страниц' : 'Page checks')),
-                      ]),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.fact_check_outlined, size: 20),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Text(
+                              Localizations.localeOf(context).languageCode ==
+                                      'ru'
+                                  ? 'Проверки страниц'
+                                  : 'Page checks',
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   if (hasFiles)
                     const PopupMenuItem(
@@ -994,11 +1077,11 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
         if (api != null &&
             id != null &&
             !_busy &&
-            (pending > 0 || api.checkpoints(id).isNotEmpty))
+            (pending > 0 || (!mobile && api.checkpoints(id).isNotEmpty)))
           Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              if (api.checkpoints(id).isNotEmpty)
+              if (!mobile && api.checkpoints(id).isNotEmpty)
                 IconButton(
                   tooltip: 'Restore checkpoint',
                   icon: const Icon(Icons.restore),
@@ -1015,7 +1098,11 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
               if (pending > 0)
                 TextButton.icon(
                   icon: const Icon(Icons.difference_outlined, size: 18),
-                  label: Text('Review changes · $pending'),
+                  label: Text(
+                    mobile
+                        ? '${ru ? "Правки" : "Changes"} · $pending'
+                        : 'Review changes · $pending',
+                  ),
                   onPressed: () async {
                     await showAgentChanges(context, widget.session, api, id);
                     if (mounted) setState(() {});
@@ -1023,18 +1110,23 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
                 ),
             ],
           ),
-        if (_nextAction case final key? when !locked && key.thread == thread &&
-            _mode == AgentMode.agent && key.revision == widget.session.agentCatalogRevision)
+        if (_nextAction case final key?
+            when !locked &&
+                key.thread == thread &&
+                _mode == AgentMode.agent &&
+                key.revision == widget.session.agentCatalogRevision)
           AgentNextAction(
-            request:key,
-            controller:_input,
-            dismiss:()=>setState(()=>_nextAction=null),
+            request: key,
+            controller: _input,
+            dismiss: () => setState(() => _nextAction = null),
           ),
         if (_busy && thread != null)
           _TurnStatus(thread: thread, stopping: _stopping),
         const Divider(height: 1),
         Padding(
-          padding: const EdgeInsets.all(8),
+          padding: mobile
+              ? const EdgeInsets.fromLTRB(8, 4, 4, 4)
+              : const EdgeInsets.all(8),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
@@ -1059,7 +1151,11 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
                   child: TextField(
                     controller: _input,
                     minLines: 1,
-                    maxLines: compact ? 2 : 6,
+                    maxLines: compact
+                        ? 2
+                        : mobile
+                        ? 4
+                        : 6,
                     textInputAction: TextInputAction.newline,
                     enabled: _sessionId != null && !_switching,
                     decoration: InputDecoration(
@@ -1109,31 +1205,69 @@ class _AgentPanelState extends ConsumerState<AgentPanel> {
                           ],
                         ],
                       ),
-                      hintText: 'Message the agent…',
+                      hintText: mobile
+                          ? (ru ? 'Сообщение…' : 'Message…')
+                          : 'Message the agent…',
+                      filled: mobile ? true : null,
+                      fillColor: mobile
+                          ? theme.colorScheme.surfaceContainerLow
+                          : null,
                       isDense: true,
-                      border: const OutlineInputBorder(),
+                      border: mobile
+                          ? OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide.none,
+                            )
+                          : const OutlineInputBorder(),
                     ),
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
+              SizedBox(width: mobile ? 2 : 8),
               _busy
                   ? IconButton(
                       tooltip: 'Abort',
                       onPressed: _stopping ? null : _abort,
-                      icon: const Icon(Icons.stop_circle_outlined),
+                      icon: Icon(
+                        Icons.stop_circle_outlined,
+                        color: mobile ? theme.colorScheme.error : null,
+                      ),
                     )
                   : IconButton(
                       tooltip: 'Send',
                       onPressed: _sessionId == null || _switching || _stopping
                           ? null
                           : _send,
-                      icon: const Icon(Icons.send),
+                      icon: Icon(
+                        mobile ? Icons.arrow_upward_rounded : Icons.send,
+                      ),
                     ),
             ],
           ),
         ),
       ],
+    );
+    if (!mobile) return conversation;
+    // Keep the composer reachable with the IME open in landscape.
+    return LayoutBuilder(
+      builder: (_, bounds) {
+        final minHeight =
+            210.0 +
+            (_writeUnavailable && !_starting ? 110 : 0) +
+            (pending > 0 ? 48 : 0) +
+            (_nextAction != null ? 84 : 0) +
+            (omitted > 0 ? 52 : 0);
+        return SingleChildScrollView(
+          reverse: true,
+          primary: false,
+          child: SizedBox(
+            height: bounds.maxHeight
+                .clamp(minHeight, double.infinity)
+                .toDouble(),
+            child: conversation,
+          ),
+        );
+      },
     );
   }
 }

@@ -22,6 +22,9 @@ import '../input/keyboard_mapping.dart';
 import '../rendering/code_painter.dart';
 import '../rendering/expanded_line.dart';
 import 'hex_color_picker.dart';
+import 'callers_sheet.dart';
+import 'call_tree_sheet.dart';
+import 'symbol_preview.dart';
 import 'rename_symbol_dialog.dart';
 
 bool _foldableDeclaration(String line) {
@@ -176,6 +179,10 @@ class _CodeEditorState extends State<CodeEditor>
   final _horizontal = ScrollController();
   StreamSubscription<void>? _subscription;
   StreamSubscription<String>? _graphSubscription;
+  final _preview = SymbolPreview();
+  String get _treeLabel => Localizations.localeOf(context).languageCode == 'ru'
+      ? 'Дерево вызовов' : 'Call hierarchy';
+
   Timer? _hintTimer;
   int _hintRequest = 0;
   (String,String)? _hintFile;
@@ -243,6 +250,8 @@ class _CodeEditorState extends State<CodeEditor>
     _syncHints();
     _subscription = _editor.changes.listen((_) => _onChange());
     _focus.addListener(_focusChanged);
+    _scroll.addListener(_preview.hide);
+    _horizontal.addListener(_preview.hide);
     _scroll.addListener(_repaint);
     _horizontal.addListener(_repaint);
     _scheduleReveal();
@@ -257,6 +266,7 @@ class _CodeEditorState extends State<CodeEditor>
     super.didUpdateWidget(oldWidget);
     _syncHints();
     if (oldWidget.controller != _editor) {
+      _preview.hide();
       _subscription?.cancel();
       _subscription = _editor.changes.listen((_) => _onChange());
       _collapsedFolds.clear();
@@ -329,6 +339,7 @@ class _CodeEditorState extends State<CodeEditor>
   }
 
   void _onChange() {
+    _preview.hide();
     _syncHints();
     _syncIme();
     final line = _editor.buffer.positionAt(_editor.selection.extent).line;
@@ -589,8 +600,9 @@ class _CodeEditorState extends State<CodeEditor>
     });
   }
 
-  Widget _hintWidget(List<EditorCall> calls,double top) {
-    final label = '${calls.length} ${calls.length == 1 ? "call" : "calls"}';
+  Widget _hintWidget(List<EditorCall> calls,double top,int line) {
+    final ru = Localizations.localeOf(context).languageCode == 'ru';
+    final label = callSummary(calls, ru);
     final names = calls.take(12).map((c) => c.caller).toSet().take(3).join(', ');
     final color = Color(widget.session.theme.color('muted'));
     return Positioned(
@@ -599,45 +611,55 @@ class _CodeEditorState extends State<CodeEditor>
         cursor:SystemMouseCursors.click,
         child: GestureDetector(
           behavior:HitTestBehavior.opaque,
-          onTap:() => _showCallers(calls),
+          onTap:() => _showCallers(calls, browse:true),
+          onLongPress:() => _showCallers(calls),
           child:Row(children:[
             Icon(Icons.call_received,size:_fontSize*.9,color:color),
             const SizedBox(width:5),
-            Flexible(child:Text('$label  ·  $names',maxLines:1,
+            Flexible(child:LayoutBuilder(builder:(_,bounds)=>Text(
+              bounds.maxWidth<360 ? label : '$label  ·  $names',maxLines:1,
               overflow:TextOverflow.ellipsis,
-              style:TextStyle(fontSize:_fontSize*.82,color:color))),
+              style:TextStyle(fontSize:_fontSize*.82,color:color)))),
+            Tooltip(message:_treeLabel,child:GestureDetector(
+              behavior:HitTestBehavior.opaque,
+              onTap:() {
+                final name = calls.first.target.split('.').last;
+                final col = RegExp(r'[a-zA-Z_$][\w$]*')
+                    .allMatches(_editor.buffer.getLine(line))
+                    .where((m) => m[0] == name).firstOrNull?.start;
+                if (col != null) {
+                  _lookup(usages:false,tree:true,offset:_editor.buffer.offsetAt(TextPoint(line,col)));
+                }
+              },
+              child:SizedBox(width:38,child:Icon(Icons.account_tree_outlined,size:_fontSize,color:color)),
+            )),
           ]),
         ),
       ),
     );
   }
 
-  Future<void> _showCallers(List<EditorCall> calls) async {
+  Future<void> _showCallers(List<EditorCall> calls, {bool browse = false}) async {
     final file = _hintFile;
-    if (file == null) return;
-    final call = calls.length == 1 ? calls.first :
-        await showModalBottomSheet<EditorCall>(
-          context:context,
-          builder:(context) => SafeArea(child:ListView.builder(
-            shrinkWrap:true,
-            itemCount:calls.length,
-            itemBuilder:(context,i) {
-              final item = calls[i];
-              return ListTile(
-                title:Text('${item.caller} → ${item.target}'),
-                subtitle:Text('${item.path}:${item.line+1}'),
-                onTap:() => Navigator.pop(context,item),
-              );
-            },
-          )),
-        );
-    if (!mounted || call == null || file != _savedFile() ||
-        !_hints.values.any((rows) => identical(rows,calls) || rows.contains(call))) {
+    if (file == null || calls.isEmpty) return;
+    if (_isTouchPlatform) _hideKeyboard();
+    final call = calls.length == 1 && !browse
+        ? calls.first
+        : await showCallersSheet(context, file.$1, file.$2, calls);
+    if (!mounted || call == null || file != _savedFile()) return;
+    final originLine = _hints.entries.where((e) =>
+        identical(e.value, calls) || e.value.contains(call)).firstOrNull?.key;
+    if (originLine == null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
+        Localizations.localeOf(context).languageCode == 'ru'
+            ? 'Список вызовов изменился. Откройте его снова.'
+            : 'Call sites changed. Reopen the list.',
+      )));
       return;
     }
     final uri = Uri.directory(file.$1).resolveUri(Uri(pathSegments:call.path.split('/')));
     await widget.session.jumpToSource(uri,call.line,call.column,
-        identifier:call.target.split('.').last);
+        identifier:call.target.split('.').last, fromLine:originLine);
   }
 
   int _lookupId = 0;
@@ -645,7 +667,9 @@ class _CodeEditorState extends State<CodeEditor>
   bool get _definitionModifier => HardwareKeyboard.instance.isMetaPressed ||
       (defaultTargetPlatform != TargetPlatform.macOS && HardwareKeyboard.instance.isControlPressed);
 
-  Future<void> _lookup({required bool usages,int? offset,bool rename = false}) async {
+  Future<void> _lookup({required bool usages,int? offset,bool rename = false,bool tree = false}) async {
+    _preview.hide();
+    if (tree && _isTouchPlatform) _hideKeyboard();
     final request = ++_lookupId;
     final file = _savedFile();
     void notice(String text) {
@@ -691,7 +715,7 @@ class _CodeEditorState extends State<CodeEditor>
         notice('No indexed ${usages ? "usages" : "definition"} for $name.');
         return;
       }
-      final SymbolLocation? result = !usages && results.length == 1 ? results.first :
+      final SymbolLocation? result = tree ? await showCallTree(context,file.$1,results) : !usages && results.length == 1 ? results.first :
           await showModalBottomSheet<SymbolLocation>(
             context:context,
             builder:(context) => SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[
@@ -711,7 +735,9 @@ class _CodeEditorState extends State<CodeEditor>
           );
       if (result == null || !current()) return;
       final uri = Uri.directory(file.$1).resolveUri(Uri(pathSegments:result.path.split('/')));
-      await widget.session.jumpToSource(uri,result.line,result.column,identifier:name);
+      await widget.session.jumpToSource(uri,result.line,result.column,
+          identifier:tree ? result.label.split('.').last : name,
+          fromLine:tree ? point.line : null);
     } catch (error) {
       if (current()) notice('Navigation failed: $error');
     }
@@ -939,6 +965,22 @@ class _CodeEditorState extends State<CodeEditor>
     return KeyEventResult.ignored;
   }
 
+  void _queuePreview(Offset local,Offset global,{bool touch=false}) {
+    _preview.schedule(context,global,touch:touch,resolve:() async {
+      final file = _savedFile();
+      if (file == null || local.dx < 60) return null;
+      final point = _editor.buffer.positionAt(_offsetAt(local));
+      final line = _editor.buffer.getLine(point.line);
+      final match = RegExp(r'[a-zA-Z_$][\w$]*').allMatches(line)
+          .where((m) => m.start <= point.column && point.column < m.end).firstOrNull;
+      if (match == null) return null;
+      final results = await editorLocations(file.$1,file.$2,match[0]!,point.line,
+          match.start,usages:false);
+      if (!mounted || file != _savedFile() || results.length != 1) return null;
+      return (file.$1,results.single);
+    });
+  }
+
   int _offsetAt(Offset point) {
     final regions = _foldRegions();
     final visible = _visibleLines(regions);
@@ -1031,6 +1073,10 @@ class _CodeEditorState extends State<CodeEditor>
             child: Text(diagnostic.message ?? 'Naming convention'),
           ),
         for (final entry in {
+          if (_hints.containsKey(_editor.buffer.positionAt(offset).line))
+            'callers': Localizations.localeOf(context).languageCode == 'ru'
+                ? 'Места вызова' : 'Show callers',
+          'tree':_treeLabel,
           'definition':'Go to Definition',
           'usages':'Find All Usages',
           'rename':'Rename Symbol…',
@@ -1053,7 +1099,12 @@ class _CodeEditorState extends State<CodeEditor>
       ],
     );
     if (!mounted || controller != _editor) return;
-    if (action == 'rename') {
+    if (action == 'tree') {
+      await _lookup(usages:false,tree:true,offset:offset);
+    } else if (action == 'callers') {
+      final calls = _hints[_editor.buffer.positionAt(offset).line];
+      if (calls != null) await _showCallers(calls, browse: true);
+    } else if (action == 'rename') {
       await _lookup(usages:false,rename:true,offset:offset);
     } else if (action == 'undoRename') {
       await _undoRename();
@@ -1079,6 +1130,7 @@ class _CodeEditorState extends State<CodeEditor>
 
   Widget _keyboardDismissBar() {
     final theme = widget.session.theme;
+    final calls = _hints[_editor.buffer.positionAt(_editor.selection.extent).line];
     final navigation = <Widget>[
       IconButton(
         tooltip:'Go to Definition',
@@ -1120,6 +1172,17 @@ class _CodeEditorState extends State<CodeEditor>
                       primary: false,
                       child: Row(
                         children: [
+                          IconButton(
+                            tooltip:_treeLabel,
+                            icon:const Icon(Icons.account_tree_outlined,size:19),
+                            onPressed:() => _lookup(usages:false,tree:true),
+                          ),
+                          if (calls != null)
+                            TextButton.icon(
+                              onPressed: () => _showCallers(calls, browse: true),
+                              icon: const Icon(Icons.call_received, size: 17),
+                              label: Text(callSummary(calls, Localizations.localeOf(context).languageCode == 'ru')),
+                            ),
                           IconButton(
                             tooltip: 'Indent',
                             onPressed: _editor.selection.isCollapsed
@@ -1233,8 +1296,11 @@ class _CodeEditorState extends State<CodeEditor>
             onKeyEvent: _key,
             child: MouseRegion(
               cursor: SystemMouseCursors.text,
+              onHover:(e) => _queuePreview(e.localPosition,e.position),
+              onExit:(_) => _preview.hide(),
               child: Listener(
                 onPointerDown: (e) {
+                  _preview.hide();
                   _definitionClick = false;
                   final row = ((e.localPosition.dy+viewport.scrollOffset)/_lineHeight).floor();
                   if (_isHintRow(visibleLines,row)) {
@@ -1297,7 +1363,8 @@ class _CodeEditorState extends State<CodeEditor>
                     _dragAnchor ?? _editor.selection.anchor,
                     _offsetAt(e.localPosition),
                   ),
-                  onLongPressEnd: (_) {
+                  onLongPressEnd: (e) {
+                    _queuePreview(e.localPosition,e.globalPosition,touch:true);
                     _dragAnchor = null;
                   },
                   child: Stack(
@@ -1359,7 +1426,7 @@ class _CodeEditorState extends State<CodeEditor>
                       for (var i = viewport.firstLine(visibleLines.length);
                           i < viewport.endLine(visibleLines.length); i++)
                         if (_isHintRow(visibleLines,i))
-                          _hintWidget(_hints[visibleLines[i]]!,i*_lineHeight-viewport.scrollOffset),
+                          _hintWidget(_hints[visibleLines[i]]!,i*_lineHeight-viewport.scrollOffset,visibleLines[i]),
                       if (_completions.isNotEmpty)
                         _completionPopup(constraints.maxWidth),
                     ],
@@ -1579,6 +1646,7 @@ class _CodeEditorState extends State<CodeEditor>
   @override
   void dispose() {
     _hintTimer?.cancel();
+    _preview.hide();
     WidgetsBinding.instance.removeObserver(this);
     _graphSubscription?.cancel();
     _namingTimer?.cancel();

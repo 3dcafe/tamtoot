@@ -113,3 +113,25 @@ class _NavigationIndex {
       }
   }
 }
+
+/// Resolve inside the workspace before streaming a small context window.
+/// No language server or agent session is started for a preview.
+Future<Map<int, String>> editorCallPreview(String root, EditorCall call) async {
+  final context = ToolContext(root: root, sessionId: '', callId: 'preview');
+  final resolved = context.resolve(call.path);
+  if (!resolved.inside || call.line < 0) return {};
+  final file = File(resolved.absolute);
+  await _checkExistingFile(context, file, call.path);
+  if (await file.length() > 2 * 1024 * 1024) return {};
+  final rows = <int, String>{};
+  var row = 0;
+  await for (final line in file.openRead().transform(utf8.decoder).transform(const LineSplitter())) {
+    if (row >= call.line - 1) {
+      final start = row == call.line ? (call.column - 64).clamp(0, line.length) : 0;
+      final end = math.min(start + 180, line.length);
+      rows[row] = '${start > 0 ? "…" : ""}${line.substring(start, end)}${end < line.length ? "…" : ""}';
+    }
+    if (row++ >= call.line + 1) break;
+  }
+  return rows;
+}

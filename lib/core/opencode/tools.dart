@@ -28,6 +28,7 @@ part 'ui_actions.dart';
 part 'ui_memory.dart';
 part 'ui_replay.dart';
 part 'graph_navigation.dart';
+part 'graph_hierarchy.dart';
 part 'graph_rename.dart';
 part 'web_resource.dart';
 part 'github_repository.dart';
