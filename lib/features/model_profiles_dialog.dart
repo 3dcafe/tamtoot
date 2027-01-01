@@ -26,6 +26,8 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
   final _temperature = TextEditingController();
   List<String> _models = const [];
   String? _selectedModel;
+  final _automatic = <String, bool>{};
+  bool get _autoTune => _automatic[_providerId] ?? true;
   var _think = false;
   var _nativeTools = false;
   var _contextTokens = ProviderConfig.defaultContextTokens;
@@ -76,6 +78,8 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       if (!mounted) return;
       final ollama = config.providers['ollama'];
       _url.text = ollama?.baseURL ?? 'http://127.0.0.1:11434';
+      _automatic['ollama'] = ollama?.autoTune ?? true;
+      _automatic['litellm'] = config.providers['litellm']?.autoTune ?? true;
       _think = ollama?.think ?? false;
       _contextTokens =
           ollama?.contextTokens ?? ProviderConfig.defaultContextTokens;
@@ -154,6 +158,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
     final model = _compatibleModel.text.trim();
     return ProviderConfig(
       id: 'litellm',
+      autoTune: _autoTune,
       type: 'openai-compatible',
       baseURL: url,
       apiKey: key,
@@ -230,6 +235,7 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
       type: 'ollama',
       baseURL: _url.text.trim(),
       think: _think,
+      autoTune: _autoTune,
       contextTokens: _contextTokens,
       outputTokens: _outputTokens,
       timeoutSeconds: timeout,
@@ -299,6 +305,16 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
                 }),
         ),
         const SizedBox(height: 12),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Automatic model settings'),
+          subtitle: const Text(
+            'Detect tool support, context and reasoning. Use saved settings if metadata is unavailable.',
+          ),
+          value: _autoTune,
+          onChanged: (v) => setState(() => _automatic[_providerId] = v),
+        ),
         if (_providerId == 'litellm') ...[
           TextField(
             controller: _compatibleUrl,
@@ -378,7 +394,9 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
           SwitchListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            title: const Text('Reasoning (think)'),
+            title: Text(
+              _autoTune ? 'Fallback reasoning (think)' : 'Reasoning (think)',
+            ),
             subtitle: const Text(
               'Turn off reasoning on models that support this switch.',
             ),
@@ -387,7 +405,11 @@ class _ModelProfilesSettingsState extends State<ModelProfilesSettings> {
           ),
           DropdownButtonFormField<int>(
             initialValue: _contextTokens,
-            decoration: const InputDecoration(labelText: 'Context window'),
+            decoration: InputDecoration(
+              labelText: _autoTune
+                  ? 'Maximum context window'
+                  : 'Context window',
+            ),
             items: [
               for (final tokens in ProviderConfig.contextChoices)
                 DropdownMenuItem(

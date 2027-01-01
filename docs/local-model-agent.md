@@ -77,3 +77,23 @@ On mobile or with a configured context of up to 16,384 tokens, short tasks use a
 Use **Restore checkpoint** beside the file review controls. Choose the step to undo, review the affected files, then select **Restore**. This rewinds that step and later tracked edits in the same conversation. One tracked local shell command groups its changed files. Save open edits first. A conflict detected during preflight blocks the restore.
 
 The project retains up to 40 recent steps within a separate 6 MiB history budget. The history uses the private review journal when available. Accepting or rejecting a file removes its older checkpoints. Empty directories, ignored files and untracked shell changes are outside the history. Keep a separate backup for larger changes.
+
+### Read the context meter
+
+Tap the percentage beside a model response or in the waiting bar. The percentage is the input size for **one request** divided by the configured context window. It does not add together all requests in the conversation. The sheet shows reply tokens separately. The reply reserve is a planning allowance capped at half the context window.
+
+A leading `≈` marks an estimate. Before output arrives, Tamtoot estimates the message text, arguments, and tool definitions. If the provider reports usage, the meter uses its input count and adjusts subsequent estimates within that turn. The first-response time measures the delay to the first streamed content, reasoning or tool event, including any earlier retries. Requests handled entirely by the IDE have no model meter.
+
+Long conversations omit older exchanges from the outgoing copy first. Large past write payloads and older tool outputs may also be shortened. The current user request and latest tool result are retained. The sheet reports omitted turns, shortened messages and estimated savings. A large single request can still exceed the model limit. Narrow the selected code or ask for one change at a time if the context retry fails.
+
+### Automatic model settings
+
+Enable **Automatic model settings** in the agent provider settings and save the profile. New profiles use automatic settings. Existing Ollama profiles with an explicit reasoning switch or context size keep their manual settings until you enable the switch. In provider JSON, set `autoTune` to `true` or `false`. A project provider can override the global profile.
+
+Tamtoot asks Ollama for the selected model through `/api/show`. Compatible providers use the exact model ID in the configured `models` endpoint. The lookup sends no project content. A runner caches successful lookups for ten minutes and unsuccessful ones for thirty seconds. Saving the profile resets the runner. Unavailable metadata leaves the configured defaults in use.
+
+- The configured context window is a ceiling. Short tasks start with 8K or 16K. Analysis, debugging and longer histories can use 16K or 32K. Larger prompts may use more space within the model and profile limits. Compatible servers manage their own window, so this setting bounds the IDE's local budget.
+- Reasoning depends on the advertised controls. Routine work prefers off or a low setting. Complex work can use enabled or medium reasoning. Without compatible controls, the provider chooses its default.
+- Models without native tools receive a text JSON protocol. When the server explicitly rejects native tools before streaming any output, the runner can retry once in text mode. **Codex-style native tools** disables this fallback. No model is downloaded or switched.
+
+Tap the context percentage on an answer to see the applied settings, tool format and reasoning mode.

@@ -6,7 +6,7 @@ import 'dart:math' as math;
 import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:analyzer/dart/analysis/utilities.dart' show parseString;
-import 'package:crypto/crypto.dart' show sha256;
+import 'package:crypto/crypto.dart' show Digest, sha256;
 import 'package:html/parser.dart' as html;
 import 'package:html/dom.dart' as dom;
 import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
@@ -20,6 +20,7 @@ import 'llm.dart';
 import 'file_review.dart';
 
 part 'agent_tools.dart';
+part 'read_page.dart';
 part 'code_graph.dart';
 part 'continuity.dart';
 part 'graph_navigation.dart';
@@ -362,60 +363,7 @@ Tool _read() => Tool(
       );
     }
 
-    final file = File(resolved.absolute);
-    final bytes = await file.openRead(0, 8192).expand((c) => c).toList();
-    if (bytes.contains(0)) {
-      throw ToolFailure('Cannot read $path: it appears to be a binary file.');
-    }
-    final raw = await file.readAsBytes();
-    final lines = utf8
-        .decode(raw)
-        .split('\n')
-        .map(
-          (line) =>
-              line.endsWith('\r') ? line.substring(0, line.length - 1) : line,
-        )
-        .toList();
-    if (lines.isNotEmpty && lines.last.isEmpty) lines.removeLast();
-    if (offset > lines.length && lines.isNotEmpty) {
-      throw ToolFailure(
-        'Offset $offset is out of range: $path has ${lines.length} lines.',
-      );
-    }
-    // Keep the entire page, including its continuation hint, in the
-    // runner's output budget. Only expose complete lines for editing.
-    final body = StringBuffer();
-    var next = offset;
-    while (next <= lines.length && next - offset < limit) {
-      final line = '\n$next: ${lines[next - 1]}';
-      if (body.length + line.length + path.length + 160 > context.outputLimit) {
-        if (next == offset) {
-          throw ToolFailure(
-            'Line $next in $path exceeds the output limit. Use grep to locate '
-            'a smaller match or read the next line with offset ${next + 1}.',
-          );
-        }
-        break;
-      }
-      body.write(line);
-      next++;
-    }
-    final header = lines.isEmpty
-        ? 'Read file $path, 0 lines'
-        : 'Read file $path, lines $offset-${next - 1}';
-    if (next <= lines.length) {
-      body.write('\n[Output truncated. Continue reading with offset: $next]');
-    }
-    return ToolResult(
-      '$header$body',
-      metadata: {
-        'readWindow': (
-          digest: sha256.convert(raw).toString(),
-          start: lines.isEmpty ? 1 : offset,
-          end: lines.isEmpty ? 1 : next - 1,
-        ),
-      },
-    );
+    return _readPage(File(resolved.absolute), path, offset, limit, context);
   },
 );
 
@@ -459,12 +407,14 @@ const _maxSourceErrors = 20;
 const _sourceCheckTimeout = Duration(seconds: 90);
 
 ReadWindow _windowOf(List<int> raw) {
-  final lines = utf8.decode(raw).split('\n');
-  if (lines.isNotEmpty && lines.last.isEmpty) lines.removeLast();
+  var count = raw.isNotEmpty && raw.last != 10 ? 1 : 0;
+  for (final byte in raw) {
+    if (byte == 10) count++;
+  }
   return (
     digest: sha256.convert(raw).toString(),
     start: 1,
-    end: lines.isEmpty ? 1 : lines.length,
+    end: math.max(1, count),
   );
 }
 

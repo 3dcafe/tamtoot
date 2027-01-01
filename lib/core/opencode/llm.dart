@@ -17,6 +17,7 @@ class LlmException implements Exception {
     this.retryable = false,
     this.isTimeout = false,
     this.isContextOverflow = false,
+    this.unsupportedTools = false,
     this.retryAfterMs,
   });
 
@@ -29,6 +30,7 @@ class LlmException implements Exception {
 
   /// The runner may retry once with less history before any output streams.
   final bool isContextOverflow;
+  final bool unsupportedTools;
 
   /// Provider-requested delay (Retry-After), bounded by the retry policy.
   final int? retryAfterMs;
@@ -124,6 +126,8 @@ class ProviderConfig {
     required this.baseURL,
     this.apiKey,
     this.think,
+    this.autoTune = false,
+    this.thinkingLevel,
     this.contextTokens = defaultContextTokens,
     this.outputTokens = defaultOutputTokens,
     this.timeoutSeconds = defaultTimeoutSeconds,
@@ -143,6 +147,8 @@ class ProviderConfig {
   /// validated default for Qwen3 coding sessions), `true` enables it,
   /// `null` leaves the provider default.
   final bool? think;
+  final bool autoTune;
+  final String? thinkingLevel;
   final int contextTokens;
   final int outputTokens;
   final int timeoutSeconds;
@@ -169,6 +175,9 @@ class ProviderConfig {
             : 'ollama',
         baseURL: '${json['baseURL'] ?? json['baseUrl'] ?? _defaultBase(id)}',
         apiKey: json['apiKey'] as String?,
+        autoTune: json['autoTune'] is bool
+            ? json['autoTune'] as bool
+            : !json.containsKey('think') && !json.containsKey('num_ctx'),
         think: json['think'] is bool ? json['think'] as bool : false,
         contextTokens: contextChoices.contains(json['num_ctx'])
             ? (json['num_ctx'] as num).toInt()
@@ -241,7 +250,8 @@ class LlmClient {
 
   Stream<LlmEvent> stream(LlmRequest request) {
     // Each live response owns its connection so Stop cannot interrupt another session.
-    final http = _http ??
+    final http =
+        _http ??
         (HttpClient()..connectionTimeout = const Duration(seconds: 30));
     final controller = StreamController<LlmEvent>(
       onCancel: () {
@@ -302,12 +312,17 @@ class LlmClient {
     // with Latin-1 by default and throws "Contains invalid characters" on
     // any Cyrillic or CJK text (root cause of the transport failure).
     request.add(utf8.encode(jsonEncode(body)));
-    final response = await request.close().timeout(timeout, onTimeout: () {
-      request.abort();
-      throw TimeoutException('No response headers received', timeout);
-    });
+    final response = await request.close().timeout(
+      timeout,
+      onTimeout: () {
+        request.abort();
+        throw TimeoutException('No response headers received', timeout);
+      },
+    );
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      final bodyText = await utf8.decoder.bind(response.timeout(timeout)).join();
+      final bodyText = await utf8.decoder
+          .bind(response.timeout(timeout))
+          .join();
       throw _httpError(response.statusCode, bodyText, response.headers);
     }
     return response;
@@ -316,6 +331,15 @@ class LlmClient {
   LlmException _httpError(int status, String body, HttpHeaders headers) {
     final short = body.length > 400 ? body.substring(0, 400) : body;
     final lower = body.toLowerCase();
+    if ((status == 400 || status == 422) &&
+        RegExp(
+          r'(?:does not support|doesn.t support|unsupported) (?:tools|tool calling|function calling)|(?:tools|tool calling|function calling) (?:are |is )?not supported',
+        ).hasMatch(lower)) {
+      return const LlmException(
+        'The model rejected native tools.',
+        unsupportedTools: true,
+      );
+    }
     final overflow =
         status == 413 ||
         lower.contains('context length') ||
@@ -390,20 +414,16 @@ class LlmClient {
       'think=${provider.think} timeoutSeconds=${provider.timeoutSeconds}',
       name: 'tamtoot.opencode',
     );
-    final response = await _post(
-      http,
-      base.resolve('/api/chat'),
-      {
-        'model': request.model,
-        'messages': _ollamaMessages(request),
-        if (request.tools.isNotEmpty && request.toolChoice != 'none')
-          'tools': [for (final tool in request.tools) tool.toJson()],
-        'stream': true,
-        'options': options,
-        if (provider.think != null) 'think': provider.think,
-      },
-      timeout: timeout,
-    );
+    final response = await _post(http, base.resolve('/api/chat'), {
+      'model': request.model,
+      'messages': _ollamaMessages(request),
+      if (request.tools.isNotEmpty && request.toolChoice != 'none')
+        'tools': [for (final tool in request.tools) tool.toJson()],
+      'stream': true,
+      'options': options,
+      if (provider.thinkingLevel != null || provider.think != null)
+        'think': provider.thinkingLevel ?? provider.think,
+    }, timeout: timeout);
 
     var sawToolCall = false;
     var callCounter = 0;
@@ -526,6 +546,8 @@ class LlmClient {
       if (request.toolChoice == 'none') 'tool_choice': 'none',
       'stream': true,
       'stream_options': {'include_usage': true},
+      if (request.provider.thinkingLevel != null)
+        'reasoning_effort': request.provider.thinkingLevel,
     }, apiKey: request.provider.apiKey);
 
     // Accumulate streamed tool-call fragments by index.

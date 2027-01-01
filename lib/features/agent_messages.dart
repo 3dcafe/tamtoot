@@ -99,6 +99,7 @@ class _TurnStatus extends ConsumerWidget {
         (value) => (
           started: value.value?.startedMs,
           label: value.value?.activity ?? '',
+          waiting: value.value?.waitingUsage,
         ),
       ),
     );
@@ -123,6 +124,8 @@ class _TurnStatus extends ConsumerWidget {
               style: Theme.of(context).textTheme.labelSmall,
             ),
           ),
+          if (!stopping && status.waiting != null)
+            AgentContextMeter(status.waiting!),
           if (status.started case final int start) _Elapsed(start: start),
         ],
       ),
@@ -231,6 +234,7 @@ class _EntryView extends StatelessWidget {
                       ),
                     ),
                   ),
+                  if (entry.usage case final stats?) AgentContextMeter(stats),
                   if (isUser && entry.blocks.any((b) => b.kind == 'text'))
                     IconButton(
                       tooltip: 'Reuse in draft',

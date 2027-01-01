@@ -102,7 +102,11 @@ void main() {
     final subscription = container.listen(provider, (_, state) {
       final value = state.asData?.value;
       if (value == null) return;
-      if (value.running && value.entries.isNotEmpty && !running.isCompleted) running.complete();
+      if (value.running && value.waitingUsage != null && !running.isCompleted) {
+        expect(value.waitingUsage!['estimate'], greaterThan(0));
+        expect(value.waitingUsage!['input'], isNull);
+        running.complete();
+      }
       if (value.running) return;
       if (value.entries.length == 2 && !first.isCompleted) first.complete(value);
       if (value.entries.length == 4 && !second.isCompleted) second.complete(value);
@@ -114,6 +118,9 @@ void main() {
     final a = await first.future.timeout(const Duration(seconds: 5));
     await engine.promptAsync(id, 'two', mode: AgentMode.chat);
     final b = await second.future.timeout(const Duration(seconds: 5));
+    expect(b.waitingUsage, isNull);
+    expect(b.entries.last.usage?['input'], 5);
+    expect(b.entries.last.usage?['output'], 3);
     expect(b.entries.first, same(a.entries.first));
     expect(b.entries.map((e) => e.blocks.single.text), ['one','reply','two','reply']);
     final otherProvider = agentTimelineProvider((api: engine, id: other));

@@ -54,16 +54,40 @@ sealed class Part {
   };
 }
 
-class TextPart extends Part {
-  TextPart(this.text);
-  String text;
+/// Keep deltas separate until a UI snapshot, checkpoint or parser needs them.
+/// Settled messages retain just one string.
+sealed class _StreamedPart extends Part {
+  _StreamedPart(this._text);
+  String _text;
+  StringBuffer? _pending;
+
+  void append(String delta) {
+    if (delta.isNotEmpty) (_pending ??= StringBuffer()).write(delta);
+  }
+
+  String get text {
+    final buffer = _pending;
+    if (buffer != null) {
+      _text = _text + buffer.toString();
+      _pending = null;
+    }
+    return _text;
+  }
+
+  set text(String value) {
+    _text = value;
+    _pending = null;
+  }
+}
+
+class TextPart extends _StreamedPart {
+  TextPart(super.text);
   @override
   Map<String, dynamic> toJson() => {'type': 'text', 'text': text};
 }
 
-class ReasoningPart extends Part {
-  ReasoningPart(this.text);
-  String text;
+class ReasoningPart extends _StreamedPart {
+  ReasoningPart(super.text);
   @override
   Map<String, dynamic> toJson() => {'type': 'reasoning', 'text': text};
 }
@@ -93,6 +117,35 @@ class ChatMessage {
   final List<Part> parts;
   int createdMs;
   int? durationMs;
+  Map<String, int>? usage;
+
+  static Map<String, int>? parseUsage(Object? data) {
+    if (data is! Map) return null;
+    final values = <String, int>{
+      for (final key in const [
+        'limit',
+        'estimate',
+        'reserve',
+        'input',
+        'output',
+        'saved',
+        'schemas',
+        'tools',
+        'turns',
+        'shortened',
+        'retry',
+        'attempts',
+        'firstMs',
+        'automatic',
+        'toolMode',
+        'reasoning',
+      ])
+        if (data[key] is int && data[key] >= 0) key: data[key] as int,
+    };
+    return (values['limit'] ?? 0) > 0 && values.containsKey('estimate')
+        ? values
+        : null;
+  }
 
   /// Finish reason recorded when an assistant message settles
   /// (`stop`, `length`, `tool-calls`, `error`, `aborted`).
@@ -116,6 +169,7 @@ class ChatMessage {
         'created': createdMs,
         if (durationMs != null) 'duration': durationMs,
       },
+      if (usage != null) 'usage': {...usage!},
       if (finish != null) 'finish': finish,
       if (synthetic) 'synthetic': true,
       if (diagnostic) 'diagnostic': true,
@@ -143,6 +197,7 @@ class ChatMessage {
     if (time is Map && time['duration'] is num) {
       message.durationMs = (time['duration'] as num).toInt();
     }
+    message.usage = parseUsage(info['usage']);
     message.finish = info['finish'] as String?;
     message.synthetic = info['synthetic'] == true;
     message.diagnostic = info['diagnostic'] == true;

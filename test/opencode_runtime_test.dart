@@ -1684,6 +1684,33 @@ void main() {
     await expectLater(result, throwsA(isA<ToolFailure>()));
   });
 
+  test(
+    'measured model usage survives restart without leaking into prompts',
+    () async {
+      final client = ScriptClient(
+        (request) => [
+          LlmTextDelta('ready'),
+          LlmFinish('stop', inputTokens: 1234, outputTokens: 20),
+        ],
+      );
+      await scripted(client, 'Hello there');
+      final restored = (await SessionStore(root.path).get(session.id))!;
+      final stats = parseAgentEntry(
+        restored.messages.last.toJson(),
+        null,
+      ).usage!;
+      expect(stats['input'], 1234);
+      expect(stats['output'], 20);
+      expect(stats['attempts'], 1);
+      expect(stats['firstMs'], isNonNegative);
+      await scripted(client, 'Hello again');
+      expect(
+        client.requests.last.messages.map((m) => m.text).join(),
+        isNot(contains('1234')),
+      );
+    },
+  );
+
   test('android host simulation is advertised in the system prompt', () async {
     simulatedHostPlatform = 'android';
     addTearDown(() => simulatedHostPlatform = null);

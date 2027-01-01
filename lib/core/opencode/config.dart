@@ -42,6 +42,7 @@ class OpencodeConfig {
       type: 'ollama',
       baseURL: 'http://127.0.0.1:11434',
       think: false,
+      autoTune: true,
     ),
   };
 
@@ -59,7 +60,9 @@ class OpencodeConfig {
         ? Platform.environment['HOME'] ?? Platform.environment['USERPROFILE']
         : (await resolve()).path;
     if (home == null || !Directory(home).isAbsolute) {
-      throw const FileSystemException('No writable settings directory configured');
+      throw const FileSystemException(
+        'No writable settings directory configured',
+      );
     }
     return _file(home);
   }
@@ -185,6 +188,7 @@ class OpencodeConfig {
           for (final entry in providers.entries)
             entry.key: {
               'type': entry.value.type,
+              'autoTune': entry.value.autoTune,
               'baseURL': entry.value.baseURL,
               if (entry.value.apiKey != null) 'apiKey': entry.value.apiKey,
               if (entry.value.think != null) 'think': entry.value.think,

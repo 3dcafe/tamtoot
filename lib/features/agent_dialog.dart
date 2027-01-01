@@ -12,6 +12,7 @@ import 'ssh_connection_dialog.dart';
 import '../core/ssh/ssh_profiles.dart';
 import 'agent_change_review.dart';
 import 'agent_entry.dart';
+import 'agent_context_meter.dart';
 import 'agent_files.dart';
 import 'agent_templates.dart';
 import 'agent_timeline.dart';

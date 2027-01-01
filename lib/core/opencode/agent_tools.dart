@@ -61,3 +61,28 @@ List<Tool> toolsForTask(List<Tool> all, String task, int tokens) {
     return pattern == null || RegExp(pattern).hasMatch(text);
   }).toList();
 }
+
+/// Only shorten built-in descriptions. Preserve parameter names, constraints
+/// and required fields for both native and text-only protocols.
+LlmToolDef compactDefinition(Tool tool) {
+  final description = switch (tool.name) {
+    'read' =>
+      'Read a file or directory. Lines start at 1. Use offset and limit to page.',
+    'write' =>
+      'Create a file with complete content. Use edit for existing files.',
+    'edit' =>
+      'Read first. Replace unique oldString exactly, preserving indentation. Use replaceAll only for intentional global changes.',
+    'edit_lines' =>
+      'Replace an inclusive range of freshly read lines, starting at 1.',
+    'append' => 'Append only new lines at the end of an existing file.',
+    'glob' => 'Find project files by path pattern.',
+    'grep' => 'Find matching text in project files.',
+    _ => null,
+  };
+  if (description == null) return tool.definition();
+  return LlmToolDef(
+    name: tool.name,
+    description: description,
+    parameters: tool.parameters,
+  );
+}

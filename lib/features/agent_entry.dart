@@ -1,4 +1,5 @@
 import 'dart:convert';
+import '../core/opencode/message.dart' show ChatMessage;
 
 class AgentEntry {
   AgentEntry({
@@ -7,6 +8,7 @@ class AgentEntry {
     required this.blocks,
     this.createdMs,
     this.durationMs,
+    this.usage,
     this.replyIntervalMs,
     this.diagnostic = false,
   });
@@ -15,6 +17,7 @@ class AgentEntry {
   final List<AgentBlock> blocks;
   final int? createdMs;
   final int? durationMs;
+  final Map<String, int>? usage;
   final int? replyIntervalMs;
   final bool diagnostic;
 }
@@ -100,6 +103,7 @@ AgentEntry parseAgentEntry(Map<String, dynamic> message, int? previousReplyMs) {
     role: role,
     blocks: List.unmodifiable(blocks),
     createdMs: createdMs,
+    usage: info is Map ? ChatMessage.parseUsage(info['usage']) : null,
     durationMs: duration is num ? duration.toInt() : null,
     diagnostic: diagnostic,
     replyIntervalMs:

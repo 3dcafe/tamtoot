@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/opencode/engine.dart';
@@ -28,6 +28,7 @@ class AgentTimeline {
     required this.revision,
     required this.startedMs,
     required this.activity,
+    this.waitingUsage,
   });
 
   final List<AgentEntry> entries;
@@ -37,6 +38,7 @@ class AgentTimeline {
   final int revision;
   final int? startedMs;
   final String activity;
+  final Map<String, int>? waitingUsage;
 }
 
 final agentTimelineProvider = StreamProvider.autoDispose
@@ -116,12 +118,16 @@ class _ConversationCursor {
     final updated = <AgentEntry>[];
     var previous = lastReply;
     int? started;
+    Map<String, int>? waitingUsage;
     var stableCount = 0;
     for (var i = 0; i < raw.length; i++) {
       final info = raw[i]['info'];
       if (info is Map && info['synthetic'] == true) continue;
       final entry = parseAgentEntry(raw[i], previous);
-      if (entry.blocks.isEmpty && entry.role != 'user') continue;
+      if (entry.blocks.isEmpty && entry.role != 'user') {
+        if (running && i == raw.length - 1) waitingUsage = entry.usage;
+        continue;
+      }
       final old = updated.length < previousTail.length
           ? previousTail[updated.length]
           : null;
@@ -130,6 +136,7 @@ class _ConversationCursor {
           old.id == entry.id &&
           old.createdMs == entry.createdMs &&
           old.durationMs == entry.durationMs &&
+          mapEquals(old.usage, entry.usage) &&
           old.replyIntervalMs == entry.replyIntervalMs &&
           old.diagnostic == entry.diagnostic &&
           old.role == entry.role &&
@@ -162,7 +169,12 @@ class _ConversationCursor {
       running: running,
       revision: thread.api.sessionRevision(thread.id),
       startedMs: running ? started : null,
-      activity: running ? agentActivity(updated) : '',
+      waitingUsage: waitingUsage,
+      activity: waitingUsage != null
+          ? 'Waiting for first response…'
+          : running
+          ? agentActivity(updated)
+          : '',
     );
   }
 }
