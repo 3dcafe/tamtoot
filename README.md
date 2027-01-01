@@ -14,6 +14,22 @@ Tamtoot is a **free code and plain-text editor** and an extensible Flutter IDE f
 
 ## Release notes
 
+[Tamtoot 0.1.17 — English release notes](docs/releases/0.1.17.en.md) · [Tamtoot 0.1.17 — что нового](docs/releases/0.1.17.ru.md)
+
+**0.1.17 highlights** — A compact Android layout, call hierarchy with inline previews, separate counts for calls from tests, adaptive local model settings, persistent checkpoints and repeatable web page checks.
+
+[Tamtoot 0.1.16 — English release notes](docs/releases/0.1.16.en.md) · [Tamtoot 0.1.16 — что нового](docs/releases/0.1.16.ru.md)
+
+[Tamtoot 0.1.15 — English release notes](docs/releases/0.1.15.en.md) · [Tamtoot 0.1.15 — что нового](docs/releases/0.1.15.ru.md)
+
+[Tamtoot 0.1.14 — English release notes](docs/releases/0.1.14.en.md) · [Tamtoot 0.1.14 — что нового](docs/releases/0.1.14.ru.md)
+
+[Tamtoot 0.1.13 — English release notes](docs/releases/0.1.13.en.md) · [Tamtoot 0.1.13 — что нового](docs/releases/0.1.13.ru.md)
+
+[Tamtoot 0.1.12 — English release notes](docs/releases/0.1.12.en.md) · [Tamtoot 0.1.12 — что нового](docs/releases/0.1.12.ru.md)
+
+[Tamtoot 0.1.11 — English release notes](docs/releases/0.1.11.en.md) · [Tamtoot 0.1.11 — что нового](docs/releases/0.1.11.ru.md)
+
 [Tamtoot 0.1.10 — English release notes](docs/releases/0.1.10.en.md) · [Tamtoot 0.1.10 — что нового](docs/releases/0.1.10.ru.md)
 
 [Tamtoot 0.1.9 — English release notes](docs/releases/0.1.9.en.md) · [Tamtoot 0.1.9 — что нового](docs/releases/0.1.9.ru.md)

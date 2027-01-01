@@ -41,6 +41,22 @@ Angular определяется по `angular.json`. **Pin preview** закре
 
 ## История обновлений
 
+[Tamtoot 0.1.17 — что нового](../releases/0.1.17.ru.md) · [English release notes](../releases/0.1.17.en.md)
+
+**Главное в 0.1.17** — компактный интерфейс Android, дерево вызовов с просмотром кода, отдельный счётчик обращений из тестов, автонастройка локальных моделей, сохранение контрольных точек и повторные проверки веб-страниц.
+
+[Tamtoot 0.1.16 — что нового](../releases/0.1.16.ru.md) · [English release notes](../releases/0.1.16.en.md)
+
+[Tamtoot 0.1.15 — что нового](../releases/0.1.15.ru.md) · [English release notes](../releases/0.1.15.en.md)
+
+[Tamtoot 0.1.14 — что нового](../releases/0.1.14.ru.md) · [English release notes](../releases/0.1.14.en.md)
+
+[Tamtoot 0.1.13 — что нового](../releases/0.1.13.ru.md) · [English release notes](../releases/0.1.13.en.md)
+
+[Tamtoot 0.1.12 — что нового](../releases/0.1.12.ru.md) · [English release notes](../releases/0.1.12.en.md)
+
+[Tamtoot 0.1.11 — что нового](../releases/0.1.11.ru.md) · [English release notes](../releases/0.1.11.en.md)
+
 [Tamtoot 0.1.10 — что нового](../releases/0.1.10.ru.md) · [English release notes](../releases/0.1.10.en.md)
 
 [Tamtoot 0.1.7 — что нового (дополняется)](../releases/0.1.7.ru.md) · [English release notes](../releases/0.1.7.en.md)
