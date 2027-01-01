@@ -22,7 +22,7 @@ void main() {
       try {
         await transport.connect(
           Platform.environment['TAMTOOT_SSH_DIAGNOSTIC_HOST']!,
-          22,
+          int.parse(Platform.environment['TAMTOOT_SSH_DIAGNOSTIC_PORT'] ?? '22'),
           confirm: (_) async => SshHostKeyDecision.once,
         );
         await transport.send(

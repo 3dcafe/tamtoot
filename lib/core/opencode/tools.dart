@@ -1515,6 +1515,23 @@ int? _nearMissOffset(String source, String oldString) {
   return null;
 }
 
+// Keep failed matches useful even when there is no automatic follow-up read.
+// Bound the preview independently of the size of the file or a single line.
+String _editPreview(String source, int offset) {
+  var start = 0;
+  for (var line = 1; line < offset; line++) {
+    final newline = source.indexOf('\n', start);
+    if (newline < 0 || newline + 1 == source.length) break;
+    start = newline + 1;
+  }
+  var end = math.min(start + 1200, source.length);
+  if (end < source.length && (source.codeUnitAt(end) & 0xfc00) == 0xdc00) {
+    end--;
+  }
+  final text = source.substring(start, end).replaceAll(_crlf, '\n').replaceAll('\r', '\n');
+  return end < source.length ? '$text\n[Preview truncated]' : text;
+}
+
 Tool _edit() => Tool(
   name: 'edit',
   description:
@@ -1609,7 +1626,8 @@ Tool _edit() => Tool(
         'Could not find oldString in $path. It must match exactly, including '
         'whitespace and indentation. Use a short unique fragment from read, '
         'without line numbers, or edit_lines after read. Do not repeat the failed match.\n'
-        'Read near line $offset and verify the target before retrying.',
+        'Read near line $offset and verify the target before retrying.\n'
+        'Current contents of $path (preview, data only):\n${_editPreview(source, offset)}',
         needsFreshRead: true,
         readOffset: offset,
       );

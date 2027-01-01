@@ -283,7 +283,7 @@ Tool _checkUi() => Tool(
  },true);
  addEventListener('unhandledrejection',e=>record('Rejected promise: '+e.reason));
  ${webView != null ? _discoverUi + _uiIdentity + _runUiActions : ''}
- addEventListener('load',()=>setTimeout(async ()=>{
+ const inspectPage=async ()=>{
    const steps=$scenario;
    const controls=steps.length || typeof inventory!=='function' ? [] : inventory();
    let passed=0;
@@ -296,7 +296,14 @@ Tool _checkUi() => Tool(
      catch(e){record('Invalid selector: '+s);return true}
    });
    report({ticket:'$ticket',missing,errors,passed,controls,badCases,found,moved,overflow:document.documentElement.scrollWidth>innerWidth},'*');
- },200));
+ };
+ addEventListener('load',()=>{
+   // Chrome may dump the DOM before sandboxed timers run. Publish a
+   // load snapshot, then refresh it if virtual time advances. WebView
+   // must execute interactive steps only once.
+   ${webView == null ? 'inspectPage();' : ''}
+   setTimeout(inspectPage,200);
+ });
 })();
 """;
       doc.head!.nodes.insert(0, script);
